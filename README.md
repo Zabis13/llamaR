@@ -16,6 +16,7 @@ The package supports GPU acceleration via Vulkan, and automatically falls back t
 - Tool-aware chat layer (`llama_chat_build`, `llama_chat_parse`) — apply a model's template with tool definitions and parse tool calls back out, with lazy-grammar constraining
 - Multimodal (vision) inference (`llama_mtmd_load`, `llama_image_load`, `llama_image_eval`) — vision/OCR models via an mmproj projector
 - Embedding extraction: single (`llama_embeddings`), batch (`llama_embed_batch`), ragnar-compatible (`embed_llamar`)
+- Context and per-sequence state snapshots (`llama_state_get_data`, `llama_state_seq_get_data`) — checkpoint a conversation, or cache a shared prefix and restore it instead of recomputing it
 - Hugging Face integration: download and cache models (`llama_hf_download`, `llama_load_model_hf`, etc.)
 - Encoder-decoder model support (T5, BART) via `llama_encode`
 - Explicit backend/device selection and multi-GPU split (`llama_load_model(devices = ...)`)
@@ -340,6 +341,22 @@ cat("Model:", info$desc, "\n")
 cat("Layers:", info$n_layer, "\n")
 cat("Context:", info$n_ctx_train, "\n")
 cat("Embedding size:", info$n_embd, "\n")
+
+# Architecture details
+cat("RoPE:", info$rope_type, "\n")
+cat("SWA window:", info$n_swa, "\n")   # 0 = full-context attention
+cat("Hybrid:", info$is_hybrid, "\n")   # attention + recurrent layers
+
+# Sampling parameters the model author recommends, when the GGUF records them
+str(llama_model_sampling_meta(model))
+```
+
+Vocabulary details:
+
+```r
+llama_vocab_get_add_bos(model)      # does the tokenizer prepend BOS?
+llama_vocab_get_attr(model, 1L)     # e.g. "control"
+llama_vocab_fim_pad(model)          # fill-in-the-middle padding token, or NA
 ```
 
 ### Text Generation
@@ -605,6 +622,46 @@ result <- llama_generate(ctx, "prompt")
 
 # Remove all LoRA adapters
 llama_lora_clear(ctx)
+
+# Read the adapter's metadata
+llama_lora_meta(lora)
+llama_lora_meta_val(lora, "general.name")
+```
+
+### Control Vectors
+
+A control vector steers generation by adding a direction to the residual stream
+over a range of layers. Unlike a LoRA it needs no adapter file.
+
+```r
+n_embd <- llama_model_info(model)$n_embd
+
+# One direction per layer, laid end to end, for layers 10..20
+vec <- rnorm(n_embd * (20 - 10 + 1)) * 0.1
+llama_apply_control_vector(ctx, vec, n_embd, il_start = 10L, il_end = 20L)
+
+llama_apply_control_vector(ctx, NULL, n_embd, 10L, 20L)   # clear it again
+```
+
+### Saving and Restoring State
+
+```r
+# Snapshot the whole context in memory, then rewind to it
+snapshot <- llama_state_get_data(ctx)
+llama_generate(ctx, "somewhere else", max_new_tokens = 32L)
+llama_state_set_data(ctx, snapshot)
+
+# Or work one sequence at a time: cache a long shared prefix once and
+# restore it into another sequence rather than decoding it again
+ctx <- llama_new_context(model, n_seq_max = 4L)
+prefix <- llama_state_seq_get_data(ctx, seq_id = 0L)
+llama_state_seq_set_data(ctx, prefix, seq_id = 1L)
+
+# The same state, on disk — the tokens travel with it
+toks <- llama_tokenize(ctx, "A long shared prefix")
+llama_state_seq_save_file(ctx, "prefix.bin", seq_id = 0L, tokens = toks)
+res <- llama_state_seq_load_file(ctx, "prefix.bin", seq_id = 0L)
+identical(res$tokens, toks)
 ```
 
 ### Verbosity Control
