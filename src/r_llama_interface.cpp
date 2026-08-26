@@ -16,7 +16,8 @@
 #undef length
 #endif
 
-#include "r_llama_ptr.h"  // type-checked externalptr arguments
+#include "r_llama_ptr.h"    // type-checked externalptr arguments
+#include "r_llama_throw.h"  // llamar_error(): throws instead of longjmp-ing
 
 #include "llama.h"
 #include "llama-ext.h"  // [llamaR] llama_get_memory_breakdown (master moved it here)
@@ -72,6 +73,21 @@ static inline llama_context * llamar_ctx_arg(SEXP x) {
 }
 static inline llama_adapter_lora * llamar_lora_arg(SEXP x) {
     return (llama_adapter_lora *) llamar_ptr_arg(x, "LoRA adapter");
+}
+
+// Throwing counterparts, for the entry points that hold a std::vector /
+// std::string / RAII guard when the argument is validated: a longjmp there
+// would skip the destructor. Those entry points wrap their body in
+// LLAMAR_ENTRYPOINT_BEGIN/END; everything else uses the plain versions above,
+// whose longjmp lets R reset the protection stack (and keeps rchk quiet).
+static inline llama_model * llamar_model_arg_throw(SEXP x) {
+    return (llama_model *) llamar_ptr_arg_throw(x, "model");
+}
+static inline llama_context * llamar_ctx_arg_throw(SEXP x) {
+    return (llama_context *) llamar_ptr_arg_throw(x, "context");
+}
+static inline llama_adapter_lora * llamar_lora_arg_throw(SEXP x) {
+    return (llama_adapter_lora *) llamar_ptr_arg_throw(x, "LoRA adapter");
 }
 
 static void model_finalizer(SEXP x) {
@@ -146,6 +162,11 @@ struct llama_gen_state {
 
 static inline llama_gen_state * llamar_gen_state_arg(SEXP x) {
     return (llama_gen_state *) llamar_ptr_arg(x, "generation state");
+}
+
+// Throwing counterpart; see llamar_model_arg_throw above.
+static inline llama_gen_state * llamar_gen_state_arg_throw(SEXP x) {
+    return (llama_gen_state *) llamar_ptr_arg_throw(x, "generation state");
 }
 
 static void gen_state_finalizer(SEXP x) {
@@ -285,7 +306,7 @@ static void llamar_model_params_from_sexp(struct llama_model_params & mparams,
                         dev = ggml_backend_dev_get((size_t) idx);
                 }
             }
-            if (!dev) Rf_error("llamaR: device not found: '%s'", dev_name);
+            if (!dev) llamar_error("llamaR: device not found: '%s'", dev_name);
             devs.push_back(dev);
         }
         devs.push_back(nullptr);  // NULL-terminated
@@ -295,6 +316,7 @@ static void llamar_model_params_from_sexp(struct llama_model_params & mparams,
 
 extern "C" SEXP r_llama_load_model(SEXP r_path, SEXP r_n_gpu_layers, SEXP r_devices,
                                    SEXP r_split_mode, SEXP r_use_mmap, SEXP r_use_mlock) {
+    LLAMAR_ENTRYPOINT_BEGIN
     ensure_backend_init();
 
     const char * path = CHAR(STRING_ELT(r_path, 0));
@@ -306,13 +328,14 @@ extern "C" SEXP r_llama_load_model(SEXP r_path, SEXP r_n_gpu_layers, SEXP r_devi
 
     llama_model * model = llama_model_load_from_file(path, mparams);
     if (!model) {
-        Rf_error("llamaR: failed to load model from '%s'", path);
+        llamar_error("llamaR: failed to load model from '%s'", path);
     }
 
     SEXP result = PROTECT(R_MakeExternalPtr(model, R_NilValue, R_NilValue));
     R_RegisterCFinalizer(result, model_finalizer);
     UNPROTECT(1);
     return result;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // Load a model whose GGUF is split across several files with a naming scheme
@@ -320,13 +343,14 @@ extern "C" SEXP r_llama_load_model(SEXP r_path, SEXP r_n_gpu_layers, SEXP r_devi
 extern "C" SEXP r_llama_load_model_from_splits(SEXP r_paths, SEXP r_n_gpu_layers,
                                                SEXP r_devices, SEXP r_split_mode,
                                                SEXP r_use_mmap, SEXP r_use_mlock) {
+    LLAMAR_ENTRYPOINT_BEGIN
     ensure_backend_init();
 
     if (TYPEOF(r_paths) != STRSXP) {
-        Rf_error("llamaR: paths must be a character vector");
+        llamar_error("llamaR: paths must be a character vector");
     }
     const int n_paths = (int) Rf_length(r_paths);
-    if (n_paths == 0) Rf_error("llamaR: paths must be non-empty");
+    if (n_paths == 0) llamar_error("llamaR: paths must be non-empty");
 
     std::vector<const char *> paths;
     paths.reserve(n_paths);
@@ -342,14 +366,15 @@ extern "C" SEXP r_llama_load_model_from_splits(SEXP r_paths, SEXP r_n_gpu_layers
     llama_model * model = llama_model_load_from_splits(paths.data(),
                                                        (size_t) n_paths, mparams);
     if (!model) {
-        Rf_error("llamaR: failed to load model from %d splits (first: '%s')",
-                 n_paths, paths[0]);
+        llamar_error("llamaR: failed to load model from %d splits (first: '%s')",
+                     n_paths, paths[0]);
     }
 
     SEXP result = PROTECT(R_MakeExternalPtr(model, R_NilValue, R_NilValue));
     R_RegisterCFinalizer(result, model_finalizer);
     UNPROTECT(1);
     return result;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // llama_split_path/_prefix take a zero-based split_no and print split_no + 1,
@@ -362,20 +387,21 @@ static int llamar_split_no_from_r(SEXP r_split_no, SEXP r_split_count) {
     const int split_no    = INTEGER(r_split_no)[0];
     const int split_count = INTEGER(r_split_count)[0];
     if (split_no == NA_INTEGER || split_count == NA_INTEGER) {
-        Rf_error("llamaR: split_no and split_count must not be NA");
+        llamar_error("llamaR: split_no and split_count must not be NA");
     }
     if (split_count < 1) {
-        Rf_error("llamaR: split_count must be at least 1, got %d", split_count);
+        llamar_error("llamaR: split_count must be at least 1, got %d", split_count);
     }
     if (split_no < 1 || split_no > split_count) {
-        Rf_error("llamaR: split_no must be between 1 and split_count (%d), got %d",
-                 split_count, split_no);
+        llamar_error("llamaR: split_no must be between 1 and split_count (%d), got %d",
+                     split_count, split_no);
     }
     return split_no - 1;
 }
 
 // Build the path of one chunk of a split GGUF from its prefix.
 extern "C" SEXP r_llama_split_path(SEXP r_prefix, SEXP r_split_no, SEXP r_split_count) {
+    LLAMAR_ENTRYPOINT_BEGIN
     const char * prefix = CHAR(STRING_ELT(r_prefix, 0));
     const int split_no    = llamar_split_no_from_r(r_split_no, r_split_count);
     const int split_count = INTEGER(r_split_count)[0];
@@ -385,12 +411,14 @@ extern "C" SEXP r_llama_split_path(SEXP r_prefix, SEXP r_split_no, SEXP r_split_
     std::vector<char> buf(4096, '\0');
     const int32_t len = llama_split_path(buf.data(), buf.size(), prefix,
                                          split_no, split_count);
-    if (len <= 0) Rf_error("llamaR: failed to build split path (prefix too long?)");
+    if (len <= 0) llamar_error("llamaR: failed to build split path (prefix too long?)");
     return Rf_mkString(buf.data());
+    LLAMAR_ENTRYPOINT_END
 }
 
 // Recover the prefix from a split path, when split_no/split_count match it.
 extern "C" SEXP r_llama_split_prefix(SEXP r_path, SEXP r_split_no, SEXP r_split_count) {
+    LLAMAR_ENTRYPOINT_BEGIN
     const char * path = CHAR(STRING_ELT(r_path, 0));
     const int split_no    = llamar_split_no_from_r(r_split_no, r_split_count);
     const int split_count = INTEGER(r_split_count)[0];
@@ -402,6 +430,7 @@ extern "C" SEXP r_llama_split_prefix(SEXP r_path, SEXP r_split_no, SEXP r_split_
     // error, so report it as NA rather than failing.
     if (len <= 0) return Rf_ScalarString(NA_STRING);
     return Rf_mkString(buf.data());
+    LLAMAR_ENTRYPOINT_END
 }
 
 extern "C" SEXP r_llama_free_model(SEXP r_model) {
@@ -513,7 +542,8 @@ extern "C" SEXP r_llama_free_context(SEXP r_ctx) {
 
 extern "C" SEXP r_llama_tokenize(SEXP r_ctx, SEXP r_text, SEXP r_add_special,
                                  SEXP r_parse_special) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -530,7 +560,7 @@ extern "C" SEXP r_llama_tokenize(SEXP r_ctx, SEXP r_text, SEXP r_add_special,
     std::vector<llama_token> tokens(n_tokens);
     int actual = llama_tokenize(vocab, text, text_len, tokens.data(), n_tokens, add_special, parse_special);
     if (actual < 0) {
-        Rf_error("llamaR: tokenization failed");
+        llamar_error("llamaR: tokenization failed");
     }
 
     SEXP r_result = PROTECT(Rf_allocVector(INTSXP, actual));
@@ -539,10 +569,12 @@ extern "C" SEXP r_llama_tokenize(SEXP r_ctx, SEXP r_text, SEXP r_add_special,
     }
     UNPROTECT(1);
     return r_result;
+    LLAMAR_ENTRYPOINT_END
 }
 
 extern "C" SEXP r_llama_detokenize(SEXP r_ctx, SEXP r_tokens) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -563,6 +595,7 @@ extern "C" SEXP r_llama_detokenize(SEXP r_ctx, SEXP r_tokens) {
     text[actual] = '\0';
 
     return Rf_mkString(text.data());
+    LLAMAR_ENTRYPOINT_END
 }
 
 // ============================================================
@@ -714,7 +747,7 @@ static llamar_sampler_params llamar_sampler_params_from_sexp(SEXP r_params) {
     llamar_sampler_params p;
     if (Rf_isNull(r_params)) return p;
     if (!Rf_isNewList(r_params)) {
-        Rf_error("llamaR: sampler parameters must be a named list");
+        llamar_error("llamaR: sampler parameters must be a named list");
     }
 
     llamar_get_float(r_params, "temp",           &p.temp);
@@ -750,7 +783,7 @@ static llamar_sampler_params llamar_sampler_params_from_sexp(SEXP r_params) {
     SEXP r_breakers = llamar_list_elt(r_params, "dry_sequence_breakers");
     if (!Rf_isNull(r_breakers)) {
         if (TYPEOF(r_breakers) != STRSXP) {
-            Rf_error("llamaR: dry_sequence_breakers must be a character vector");
+            llamar_error("llamaR: dry_sequence_breakers must be a character vector");
         }
         p.dry_sequence_breakers.clear();
         const int n = (int) Rf_length(r_breakers);
@@ -772,14 +805,14 @@ static llamar_sampler_params llamar_sampler_params_from_sexp(SEXP r_params) {
         SEXP r_tok = llamar_list_elt(r_lb, "token");
         SEXP r_val = llamar_list_elt(r_lb, "bias");
         if (Rf_isNull(r_tok) || Rf_isNull(r_val)) {
-            Rf_error("llamaR: logit_bias must be a list with 'token' and 'bias'");
+            llamar_error("llamaR: logit_bias must be a list with 'token' and 'bias'");
         }
         SEXP tok = PROTECT(Rf_coerceVector(r_tok, INTSXP));
         SEXP val = PROTECT(Rf_coerceVector(r_val, REALSXP));
         const int n = (int) Rf_length(tok);
         if ((int) Rf_length(val) != n) {
-            UNPROTECT(2);
-            Rf_error("llamaR: logit_bias 'token' and 'bias' must have equal length");
+            UNPROTECT(2);  // balance the stack before unwinding
+            llamar_error("llamaR: logit_bias 'token' and 'bias' must have equal length");
         }
         p.logit_bias.reserve(n);
         for (int i = 0; i < n; i++) {
@@ -800,6 +833,7 @@ static llamar_sampler_params llamar_sampler_params_from_sexp(SEXP r_params) {
 // generation entry points need them here.
 struct llamar_sampler_handle;
 static llamar_sampler_handle * llamar_chain_handle_get(SEXP r_chain);
+static llamar_sampler_handle * llamar_chain_handle_get_throw(SEXP r_chain);
 static llama_sampler * llamar_handle_chain_ptr(llamar_sampler_handle * h);
 
 // True when the sampler argument is a chain handle rather than a parameter
@@ -818,10 +852,12 @@ static bool llamar_is_chain_arg(SEXP r_sampler) {
 // matches how the parameter-list path behaves (a freshly built chain each
 // call). Passing FALSE carries the caller's state into the generation, for
 // deliberately continuing where a previous one left off.
+// Only the generation entry points call this, and they all wrap their body, so
+// the throwing flavour is the right one here.
 static llama_sampler * llamar_chain_copy_for_generation(SEXP r_sampler, bool reset_state) {
-    llamar_sampler_handle * h = llamar_chain_handle_get(r_sampler);
+    llamar_sampler_handle * h = llamar_chain_handle_get_throw(r_sampler);
     llama_sampler * copy = llama_sampler_clone(llamar_handle_chain_ptr(h));
-    if (!copy) Rf_error("llamaR: this sampler chain cannot be copied");
+    if (!copy) llamar_error("llamaR: this sampler chain cannot be copied");
     if (reset_state) llama_sampler_reset(copy);
     return copy;
 }
@@ -922,7 +958,8 @@ extern "C" SEXP r_llama_generate(SEXP r_ctx, SEXP r_prompt,
                                   SEXP r_grammar, SEXP r_with_timings,
                                   SEXP r_trigger_patterns, SEXP r_trigger_tokens,
                                   SEXP r_sampler_reset) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -960,13 +997,13 @@ extern "C" SEXP r_llama_generate(SEXP r_ctx, SEXP r_prompt,
     int n_tokens = llama_tokenize(vocab, prompt, prompt_len, NULL, 0, true, true);
     if (n_tokens < 0) n_tokens = -n_tokens;
     if (n_tokens == 0) {
-        Rf_error("llamaR: prompt produced zero tokens");
+        llamar_error("llamaR: prompt produced zero tokens");
     }
 
     std::vector<llama_token> prompt_tokens(n_tokens);
     int actual = llama_tokenize(vocab, prompt, prompt_len,
                                 prompt_tokens.data(), n_tokens, true, true);
-    if (actual < 0) Rf_error("llamaR: tokenization failed");
+    if (actual < 0) llamar_error("llamaR: tokenization failed");
     n_tokens = actual;
 
     if (with_timings) {
@@ -1012,8 +1049,8 @@ extern "C" SEXP r_llama_generate(SEXP r_ctx, SEXP r_prompt,
             batch = llama_batch_get_one(prompt_tokens.data() + off, n_chunk);
             if (llama_decode(ctx, batch) != 0) {
                 llama_sampler_free(smpl);
-                Rf_error("llamaR: failed to process prompt (chunk at offset %d of %d)",
-                         off, n_tokens);
+                llamar_error("llamaR: failed to process prompt (chunk at offset %d of %d)",
+                             off, n_tokens);
             }
         }
     }
@@ -1069,7 +1106,7 @@ extern "C" SEXP r_llama_generate(SEXP r_ctx, SEXP r_prompt,
         batch = llama_batch_get_one(&current_token, 1);
         if (llama_decode(ctx, batch) != 0) {
             llama_sampler_free(smpl);
-            Rf_error("llamaR: failed during token generation");
+            llamar_error("llamaR: failed during token generation");
         }
         if (with_timings) {
             t_decode_dispatch_ms += std::chrono::duration<double, std::milli>(clk::now() - t_d0).count();
@@ -1180,6 +1217,7 @@ extern "C" SEXP r_llama_generate(SEXP r_ctx, SEXP r_prompt,
     }
     UNPROTECT(1);
     return r_text;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // ============================================================
@@ -1222,7 +1260,8 @@ extern "C" SEXP r_llama_gen_begin(SEXP r_ctx, SEXP r_prompt,
                                   SEXP r_grammar,
                                   SEXP r_trigger_patterns, SEXP r_trigger_tokens,
                                   SEXP r_sampler_reset) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -1242,12 +1281,12 @@ extern "C" SEXP r_llama_gen_begin(SEXP r_ctx, SEXP r_prompt,
     // role markers are control tokens (see r_llama_generate for rationale).
     int n_tokens = llama_tokenize(vocab, prompt, prompt_len, NULL, 0, true, true);
     if (n_tokens < 0) n_tokens = -n_tokens;
-    if (n_tokens == 0) Rf_error("llamaR: prompt produced zero tokens");
+    if (n_tokens == 0) llamar_error("llamaR: prompt produced zero tokens");
 
     std::vector<llama_token> prompt_tokens(n_tokens);
     int actual = llama_tokenize(vocab, prompt, prompt_len,
                                 prompt_tokens.data(), n_tokens, true, true);
-    if (actual < 0) Rf_error("llamaR: tokenization failed");
+    if (actual < 0) llamar_error("llamaR: tokenization failed");
     n_tokens = actual;
 
     // --- build sampler chain (identical to r_llama_generate) ---
@@ -1277,8 +1316,8 @@ extern "C" SEXP r_llama_gen_begin(SEXP r_ctx, SEXP r_prompt,
         struct llama_batch batch = llama_batch_get_one(prompt_tokens.data() + off, n_chunk);
         if (llama_decode(ctx, batch) != 0) {
             llama_sampler_free(smpl);
-            Rf_error("llamaR: failed to process prompt (chunk at offset %d of %d)",
-                     off, n_tokens);
+            llamar_error("llamaR: failed to process prompt (chunk at offset %d of %d)",
+                         off, n_tokens);
         }
     }
 
@@ -1293,6 +1332,7 @@ extern "C" SEXP r_llama_gen_begin(SEXP r_ctx, SEXP r_prompt,
     R_RegisterCFinalizerEx(ptr, gen_state_finalizer, TRUE);
     UNPROTECT(1);
     return ptr;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // Begin generation from an ALREADY-PREFILLED context, without clearing the KV
@@ -1307,8 +1347,9 @@ extern "C" SEXP r_llama_gen_begin_at(SEXP r_ctx, SEXP r_n_past,
                                      SEXP r_grammar,
                                      SEXP r_trigger_patterns, SEXP r_trigger_tokens,
                                      SEXP r_sampler_reset) {
+    LLAMAR_ENTRYPOINT_BEGIN
     (void) r_n_past;
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -1345,6 +1386,7 @@ extern "C" SEXP r_llama_gen_begin_at(SEXP r_ctx, SEXP r_n_past,
     R_RegisterCFinalizerEx(ptr, gen_state_finalizer, TRUE);
     UNPROTECT(1);
     return ptr;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // One generation step. Returns a length-1 character vector with the next
@@ -1352,7 +1394,8 @@ extern "C" SEXP r_llama_gen_begin_at(SEXP r_ctx, SEXP r_n_past,
 // reached or token budget exhausted). Holds back an incomplete trailing
 // UTF-8 char until the next call; r_llama_gen_end() flushes any remainder.
 extern "C" SEXP r_llama_gen_next(SEXP r_state) {
-    llama_gen_state * st = llamar_gen_state_arg(r_state);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_gen_state * st = llamar_gen_state_arg_throw(r_state);
     if (st->done || st->n_remaining <= 0) {
         st->done = true;
         return R_NilValue;
@@ -1384,7 +1427,7 @@ extern "C" SEXP r_llama_gen_next(SEXP r_state) {
     struct llama_batch batch = llama_batch_get_one(&tok, 1);
     if (llama_decode(st->ctx, batch) != 0) {
         st->done = true;
-        Rf_error("llamaR: failed during token generation");
+        llamar_error("llamaR: failed during token generation");
     }
 
     // Emit everything except a possibly-incomplete trailing UTF-8 char, which
@@ -1400,12 +1443,14 @@ extern "C" SEXP r_llama_gen_next(SEXP r_state) {
     st->utf8_buf.erase(0, emit);
     UNPROTECT(1);
     return r_text;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // Flush any bytes still held in the carry buffer and mark the state done.
 // Safe to call multiple times. The sampler is freed by the GC finalizer.
 extern "C" SEXP r_llama_gen_end(SEXP r_state) {
-    llama_gen_state * st = llamar_gen_state_arg(r_state);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_gen_state * st = llamar_gen_state_arg_throw(r_state);
     st->done = true;
     // Whatever is left in the carry buffer is an incomplete UTF-8 character:
     // generation stopped mid-character (max_new_tokens reached, say) and the
@@ -1417,6 +1462,7 @@ extern "C" SEXP r_llama_gen_end(SEXP r_state) {
     st->utf8_buf.clear();
     UNPROTECT(1);
     return r_text;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // Sampler timings. These live on the sampler chain, which only outlives a
@@ -1466,13 +1512,14 @@ extern "C" SEXP r_llama_generate_batch(SEXP r_ctx, SEXP r_prompts,
                                        SEXP r_max_new_tokens, SEXP r_params,
                                        SEXP r_grammar,
                                        SEXP r_trigger_patterns, SEXP r_trigger_tokens) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     int n_seq = Rf_length(r_prompts);
-    if (n_seq <= 0) Rf_error("llamaR: prompts must be non-empty character vector");
+    if (n_seq <= 0) llamar_error("llamaR: prompts must be non-empty character vector");
 
     int max_new_tokens = INTEGER(r_max_new_tokens)[0];
 
@@ -1481,8 +1528,8 @@ extern "C" SEXP r_llama_generate_batch(SEXP r_ctx, SEXP r_prompts,
     // sequences would stop being independent, and there is no public setter to
     // re-seed a copy. Refuse outright rather than silently ignoring the chain.
     if (llamar_is_chain_arg(r_params)) {
-        Rf_error("llamaR: llama_generate_batch does not accept a sampler chain; "
-                 "pass a parameter list from llama_sampler_params() instead");
+        llamar_error("llamaR: llama_generate_batch does not accept a sampler chain; "
+                     "pass a parameter list from llama_sampler_params() instead");
     }
 
     const llamar_sampler_params sp = llamar_sampler_params_from_sexp(r_params);
@@ -1493,8 +1540,8 @@ extern "C" SEXP r_llama_generate_batch(SEXP r_ctx, SEXP r_prompts,
         uint32_t n_ctx = llama_n_ctx(ctx);
         uint32_t n_seq_max = llama_n_seq_max(ctx);
         if ((uint32_t) n_seq > n_seq_max) {
-            Rf_error("llamaR: %d prompts exceeds context n_seq_max=%u "
-                     "(rebuild context with larger n_seq_max)", n_seq, n_seq_max);
+            llamar_error("llamaR: %d prompts exceeds context n_seq_max=%u "
+                         "(rebuild context with larger n_seq_max)", n_seq, n_seq_max);
         }
         // Capacity check itself happens after tokenization below.
         (void) n_ctx;
@@ -1511,10 +1558,10 @@ extern "C" SEXP r_llama_generate_batch(SEXP r_ctx, SEXP r_prompts,
     for (int s = 0; s < n_seq; s++) {
         const char * p = CHAR(STRING_ELT(r_prompts, s));
         if (tokenize_text(vocab, p, prompt_tokens[s]) < 0) {
-            Rf_error("llamaR: tokenization failed for prompt %d", s + 1);
+            llamar_error("llamaR: tokenization failed for prompt %d", s + 1);
         }
         if (prompt_tokens[s].empty()) {
-            Rf_error("llamaR: prompt %d produced zero tokens", s + 1);
+            llamar_error("llamaR: prompt %d produced zero tokens", s + 1);
         }
         total_prompt_tokens += (int) prompt_tokens[s].size();
     }
@@ -1524,8 +1571,8 @@ extern "C" SEXP r_llama_generate_batch(SEXP r_ctx, SEXP r_prompts,
         uint32_t n_ctx = llama_n_ctx(ctx);
         uint32_t need  = (uint32_t) total_prompt_tokens + (uint32_t) (n_seq * max_new_tokens);
         if (need > n_ctx) {
-            Rf_error("llamaR: required tokens (%u) exceed context n_ctx=%u "
-                     "(prompts=%d, max_new=%d)", need, n_ctx, total_prompt_tokens, max_new_tokens);
+            llamar_error("llamaR: required tokens (%u) exceed context n_ctx=%u "
+                         "(prompts=%d, max_new=%d)", need, n_ctx, total_prompt_tokens, max_new_tokens);
         }
     }
 
@@ -1577,7 +1624,7 @@ extern "C" SEXP r_llama_generate_batch(SEXP r_ctx, SEXP r_prompts,
     if (llama_decode(ctx, batch) != 0) {
         llama_batch_free(batch);
         cleanup_samplers();
-        Rf_error("llamaR: prefill decode failed");
+        llamar_error("llamaR: prefill decode failed");
     }
     t_prefill += llama_time_us() - t0_prefill;
     llama_batch_free(batch);
@@ -1634,7 +1681,7 @@ extern "C" SEXP r_llama_generate_batch(SEXP r_ctx, SEXP r_prompts,
         if (llama_decode(ctx, dbatch) != 0) {
             llama_batch_free(dbatch);
             cleanup_samplers();
-            Rf_error("llamaR: decode failed during batch generation");
+            llamar_error("llamaR: decode failed during batch generation");
         }
         t_decode += llama_time_us() - t0_dec;
         if (n_splits_first_decode < 0) {
@@ -1738,6 +1785,7 @@ extern "C" SEXP r_llama_generate_batch(SEXP r_ctx, SEXP r_prompts,
 
     UNPROTECT(1);
     return result;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // ============================================================
@@ -1745,7 +1793,8 @@ extern "C" SEXP r_llama_generate_batch(SEXP r_ctx, SEXP r_prompts,
 // ============================================================
 
 extern "C" SEXP r_llama_embeddings(SEXP r_ctx, SEXP r_text) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -1759,7 +1808,7 @@ extern "C" SEXP r_llama_embeddings(SEXP r_ctx, SEXP r_text) {
 
     std::vector<llama_token> tokens(n_tokens);
     int actual = llama_tokenize(vocab, text, text_len, tokens.data(), n_tokens, true, false);
-    if (actual < 0) Rf_error("llamaR: tokenization failed");
+    if (actual < 0) llamar_error("llamaR: tokenization failed");
     n_tokens = actual;
 
     // switch to embeddings mode, clear cache, run model
@@ -1771,7 +1820,7 @@ extern "C" SEXP r_llama_embeddings(SEXP r_ctx, SEXP r_text) {
     int ret = llama_decode(ctx, batch);
     if (ret != 0) {
         llama_set_embeddings(ctx, false);
-        Rf_error("llamaR: failed to compute embeddings (decode returned %d)", ret);
+        llamar_error("llamaR: failed to compute embeddings (decode returned %d)", ret);
     }
 
     llama_synchronize(ctx);
@@ -1779,7 +1828,7 @@ extern "C" SEXP r_llama_embeddings(SEXP r_ctx, SEXP r_text) {
     float * emb = llama_get_embeddings_ith(ctx, -1);
     if (!emb) {
         llama_set_embeddings(ctx, false);
-        Rf_error("llamaR: embeddings output is NULL — model may not support embeddings");
+        llamar_error("llamaR: embeddings output is NULL — model may not support embeddings");
     }
 
     int n_embd = llama_model_n_embd(model);
@@ -1796,6 +1845,7 @@ extern "C" SEXP r_llama_embeddings(SEXP r_ctx, SEXP r_text) {
     }
     UNPROTECT(1);
     return r_result;
+    LLAMAR_ENTRYPOINT_END
 }
 
 extern "C" SEXP r_llama_get_embeddings_ith(SEXP r_ctx, SEXP r_i) {
@@ -1869,24 +1919,25 @@ static void embed_single(llama_context * ctx, const llama_vocab * vocab,
                           const char * text, float * out, int n_embd, int idx) {
     std::vector<llama_token> tokens;
     if (tokenize_text(vocab, text, tokens) < 0)
-        Rf_error("llamaR: tokenization failed for text %d", idx + 1);
+        llamar_error("llamaR: tokenization failed for text %d", idx + 1);
 
     llama_memory_clear(llama_get_memory(ctx), true);
     struct llama_batch batch = llama_batch_get_one(tokens.data(), (int) tokens.size());
     int ret = llama_decode(ctx, batch);
     if (ret != 0)
-        Rf_error("llamaR: embed decode failed for text %d (code %d)", idx + 1, ret);
+        llamar_error("llamaR: embed decode failed for text %d (code %d)", idx + 1, ret);
     llama_synchronize(ctx);
 
     float * emb = llama_get_embeddings_ith(ctx, -1);
     if (!emb)
-        Rf_error("llamaR: embeddings NULL for text %d", idx + 1);
+        llamar_error("llamaR: embeddings NULL for text %d", idx + 1);
     memcpy(out, emb, n_embd * sizeof(float));
 }
 
 // Batch embeddings: pooled path (embedding=TRUE) or sequential (embedding=FALSE)
 extern "C" SEXP r_llama_embed_batch(SEXP r_ctx, SEXP r_texts) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     bool embedding = ctx_is_embedding(r_ctx);
 
@@ -1907,7 +1958,7 @@ extern "C" SEXP r_llama_embed_batch(SEXP r_ctx, SEXP r_texts) {
     for (int s = 0; s < n_texts; s++) {
         const char * text = CHAR(STRING_ELT(r_texts, s));
         if (tokenize_text(vocab, text, all_tokens[s]) < 0)
-            Rf_error("llamaR: tokenization failed for text %d", s + 1);
+            llamar_error("llamaR: tokenization failed for text %d", s + 1);
         total_tokens += (int) all_tokens[s].size();
     }
 
@@ -1935,7 +1986,7 @@ extern "C" SEXP r_llama_embed_batch(SEXP r_ctx, SEXP r_texts) {
         llama_batch_free(batch);
         if (ret != 0) {
             UNPROTECT(1);
-            Rf_error("llamaR: batch embedding decode failed (code %d)", ret);
+            llamar_error("llamaR: batch embedding decode failed (code %d)", ret);
         }
         llama_synchronize(ctx);
 
@@ -1943,26 +1994,37 @@ extern "C" SEXP r_llama_embed_batch(SEXP r_ctx, SEXP r_texts) {
             float * emb = llama_get_embeddings_seq(ctx, (llama_seq_id) s);
             if (!emb) {
                 UNPROTECT(1);
-                Rf_error("llamaR: pooled embeddings NULL for seq %d", s);
+                llamar_error("llamaR: pooled embeddings NULL for seq %d", s);
             }
             for (int j = 0; j < n_embd; j++)
                 mat_ptr[s + j * n_texts] = (double) emb[j];
         }
     } else {
         // --- sequential: one decode per text, last-token embedding ---
+        // embed_single() reports failures by throwing, so the embeddings flag
+        // has to be restored on that path too. The PROTECT of r_mat is left
+        // alone: the throw reaches the boundary, whose Rf_error() longjmps,
+        // and R restores the protection stack itself. Unprotecting by hand
+        // here would add an exit at a different depth for rchk to trip over.
         llama_set_embeddings(ctx, true);
         std::vector<float> tmp(n_embd);
-        for (int s = 0; s < n_texts; s++) {
-            const char * text = CHAR(STRING_ELT(r_texts, s));
-            embed_single(ctx, vocab, text, tmp.data(), n_embd, s);
-            for (int j = 0; j < n_embd; j++)
-                mat_ptr[s + j * n_texts] = (double) tmp[j];
+        try {
+            for (int s = 0; s < n_texts; s++) {
+                const char * text = CHAR(STRING_ELT(r_texts, s));
+                embed_single(ctx, vocab, text, tmp.data(), n_embd, s);
+                for (int j = 0; j < n_embd; j++)
+                    mat_ptr[s + j * n_texts] = (double) tmp[j];
+            }
+        } catch (...) {
+            llama_set_embeddings(ctx, false);
+            throw;
         }
         llama_set_embeddings(ctx, false);
     }
 
     UNPROTECT(1);
     return r_mat;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // ============================================================
@@ -1982,6 +2044,7 @@ extern "C" SEXP r_llama_chat_template(SEXP r_model, SEXP r_name) {
 }
 
 extern "C" SEXP r_llama_chat_apply_template(SEXP r_tmpl, SEXP r_messages, SEXP r_add_ass) {
+    LLAMAR_ENTRYPOINT_BEGIN
     const char * tmpl = Rf_isNull(r_tmpl) ? NULL : CHAR(STRING_ELT(r_tmpl, 0));
     bool add_ass = LOGICAL(r_add_ass)[0];
 
@@ -2020,17 +2083,18 @@ extern "C" SEXP r_llama_chat_apply_template(SEXP r_tmpl, SEXP r_messages, SEXP r
     // First call to get required size
     int size = llama_chat_apply_template(tmpl, messages.data(), n_msg, add_ass, NULL, 0);
     if (size < 0) {
-        Rf_error("llamaR: failed to apply chat template");
+        llamar_error("llamaR: failed to apply chat template");
     }
 
     std::vector<char> buf(size + 1);
     int actual = llama_chat_apply_template(tmpl, messages.data(), n_msg, add_ass, buf.data(), buf.size());
     if (actual < 0) {
-        Rf_error("llamaR: failed to apply chat template");
+        llamar_error("llamaR: failed to apply chat template");
     }
     buf[actual] = '\0';
 
     return Rf_mkString(buf.data());
+    LLAMAR_ENTRYPOINT_END
 }
 
 // ============================================================
@@ -2084,9 +2148,10 @@ static void llamar_lora_sync(llama_context * ctx) {
 }
 
 extern "C" SEXP r_llama_lora_apply(SEXP r_ctx, SEXP r_adapter, SEXP r_scale) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
-    llama_adapter_lora * adapter = llamar_lora_arg(r_adapter);
+    llama_adapter_lora * adapter = llamar_lora_arg_throw(r_adapter);
 
     float scale = (float) REAL(r_scale)[0];
 
@@ -2094,12 +2159,14 @@ extern "C" SEXP r_llama_lora_apply(SEXP r_ctx, SEXP r_adapter, SEXP r_scale) {
     llamar_lora_sync(ctx);
 
     return R_NilValue;
+    LLAMAR_ENTRYPOINT_END
 }
 
 extern "C" SEXP r_llama_lora_remove(SEXP r_ctx, SEXP r_adapter) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
-    llama_adapter_lora * adapter = llamar_lora_arg(r_adapter);
+    llama_adapter_lora * adapter = llamar_lora_arg_throw(r_adapter);
 
     auto & active = g_lora_active[ctx];
     auto it = active.find(adapter);
@@ -2109,6 +2176,7 @@ extern "C" SEXP r_llama_lora_remove(SEXP r_ctx, SEXP r_adapter) {
     active.erase(it);
     llamar_lora_sync(ctx);
     return Rf_ScalarInteger(0);
+    LLAMAR_ENTRYPOINT_END
 }
 
 extern "C" SEXP r_llama_lora_clear(SEXP r_ctx) {
@@ -2178,7 +2246,8 @@ extern "C" SEXP r_llama_lora_alora_invocation_tokens(SEXP r_adapter) {
 // Passing NULL data clears any vector currently applied to the context.
 extern "C" SEXP r_llama_apply_adapter_cvec(SEXP r_ctx, SEXP r_data, SEXP r_n_embd,
                                            SEXP r_il_start, SEXP r_il_end) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     int32_t n_embd    = INTEGER(r_n_embd)[0];
     int32_t il_start  = INTEGER(r_il_start)[0];
@@ -2189,7 +2258,7 @@ extern "C" SEXP r_llama_apply_adapter_cvec(SEXP r_ctx, SEXP r_data, SEXP r_n_emb
     // definition was never seen as extern "C" and linked under a mangled name.
     if (Rf_isNull(r_data)) {
         if (llama_set_adapter_cvec(ctx, nullptr, 0, n_embd, il_start, il_end) != 0) {
-            Rf_error("llamaR: failed to clear the control vector");
+            llamar_error("llamaR: failed to clear the control vector");
         }
         return R_NilValue;
     }
@@ -2202,10 +2271,11 @@ extern "C" SEXP r_llama_apply_adapter_cvec(SEXP r_ctx, SEXP r_data, SEXP r_n_emb
     }
 
     if (llama_set_adapter_cvec(ctx, data.data(), data.size(), n_embd, il_start, il_end) != 0) {
-        Rf_error("llamaR: failed to apply the control vector "
-                 "(check n_embd and the layer range against the model)");
+        llamar_error("llamaR: failed to apply the control vector "
+                     "(check n_embd and the layer range against the model)");
     }
     return R_NilValue;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // ============================================================
@@ -2939,7 +3009,8 @@ extern "C" SEXP r_llama_state_seq_set_data(SEXP r_ctx, SEXP r_data, SEXP r_seq_i
 // Sequence state on disk. The token list travels with the state so a reloaded
 // sequence knows which prompt produced it.
 extern "C" SEXP r_llama_state_seq_save_file(SEXP r_ctx, SEXP r_path, SEXP r_seq_id, SEXP r_tokens) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     const char * path = CHAR(STRING_ELT(r_path, 0));
     llama_seq_id seq_id = (llama_seq_id) INTEGER(r_seq_id)[0];
@@ -2957,14 +3028,16 @@ extern "C" SEXP r_llama_state_seq_save_file(SEXP r_ctx, SEXP r_path, SEXP r_seq_
                                                tokens.empty() ? NULL : tokens.data(),
                                                tokens.size());
     if (written == 0) {
-        Rf_error("llamaR: failed to save the state of sequence %d to '%s'", (int) seq_id, path);
+        llamar_error("llamaR: failed to save the state of sequence %d to '%s'", (int) seq_id, path);
     }
     return Rf_ScalarReal((double) written);
+    LLAMAR_ENTRYPOINT_END
 }
 
 extern "C" SEXP r_llama_state_seq_load_file(SEXP r_ctx, SEXP r_path, SEXP r_seq_id,
                                             SEXP r_n_token_capacity) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     const char * path = CHAR(STRING_ELT(r_path, 0));
     llama_seq_id seq_id = (llama_seq_id) INTEGER(r_seq_id)[0];
@@ -2977,9 +3050,9 @@ extern "C" SEXP r_llama_state_seq_load_file(SEXP r_ctx, SEXP r_path, SEXP r_seq_
                                             capacity ? tokens.data() : NULL,
                                             capacity, &n_token_count);
     if (read == 0) {
-        Rf_error("llamaR: failed to load the state of sequence %d from '%s' "
-                 "(the file may be missing, truncated, or from an incompatible model)",
-                 (int) seq_id, path);
+        llamar_error("llamaR: failed to load the state of sequence %d from '%s' "
+                     "(the file may be missing, truncated, or from an incompatible model)",
+                     (int) seq_id, path);
     }
 
     SEXP r_toks = PROTECT(Rf_allocVector(INTSXP, (R_xlen_t) n_token_count));
@@ -2998,6 +3071,7 @@ extern "C" SEXP r_llama_state_seq_load_file(SEXP r_ctx, SEXP r_path, SEXP r_seq_
 
     UNPROTECT(3);
     return result;
+    LLAMAR_ENTRYPOINT_END
 }
 
 extern "C" SEXP r_llama_state_get_size(SEXP r_ctx) {
@@ -3095,7 +3169,8 @@ extern "C" SEXP r_llama_perf_context_print(SEXP r_ctx) {
 }
 
 extern "C" SEXP r_llama_memory_breakdown_print(SEXP r_ctx) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
     // [llamaR] upstream master removed llama_memory_breakdown_print(); it now
     // exposes llama_get_memory_breakdown() returning a per-buffer-type map, and
     // leaves printing to the caller. We aggregate and print via Rprintf.
@@ -3119,6 +3194,7 @@ extern "C" SEXP r_llama_memory_breakdown_print(SEXP r_ctx) {
             tot_ctx     / (1024.0 * 1024.0),
             tot_compute / (1024.0 * 1024.0));
     return R_NilValue;
+    LLAMAR_ENTRYPOINT_END
 }
 
 extern "C" SEXP r_llama_system_info(void) {
@@ -3151,6 +3227,7 @@ extern "C" SEXP r_llama_max_devices(void) {
 // ============================================================
 
 extern "C" SEXP r_llama_chat_builtin_templates(void) {
+    LLAMAR_ENTRYPOINT_BEGIN
     // First call to get count
     int32_t count = llama_chat_builtin_templates(NULL, 0);
     if (count <= 0) {
@@ -3166,6 +3243,7 @@ extern "C" SEXP r_llama_chat_builtin_templates(void) {
     }
     UNPROTECT(1);
     return result;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // ============================================================
@@ -3209,7 +3287,8 @@ extern "C" SEXP r_llama_batch_free(SEXP r_batch) {
 // ============================================================
 
 extern "C" SEXP r_llama_encode(SEXP r_ctx, SEXP r_tokens) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     int n_tokens = LENGTH(r_tokens);
     std::vector<llama_token> tokens(n_tokens);
@@ -3219,9 +3298,10 @@ extern "C" SEXP r_llama_encode(SEXP r_ctx, SEXP r_tokens) {
 
     struct llama_batch batch = llama_batch_get_one(tokens.data(), n_tokens);
     int32_t ret = llama_encode(ctx, batch);
-    if (ret < 0) Rf_error("llamaR: llama_encode failed (code %d)", ret);
+    if (ret < 0) llamar_error("llamaR: llama_encode failed (code %d)", ret);
 
     return Rf_ScalarInteger(ret);
+    LLAMAR_ENTRYPOINT_END
 }
 
 // ============================================================
@@ -3317,12 +3397,19 @@ static SEXP llamar_new_sampler_handle(llama_sampler * smpl, bool owned, bool is_
 }
 
 // Resolve an R handle to a live sampler, refusing anything freed or stale.
-static llamar_sampler_handle * llamar_sampler_handle_get(SEXP r_smpl) {
+//
+// `thrw` picks how a bad handle is reported: throwing (for callers inside an
+// LLAMAR_ENTRYPOINT_BEGIN/END pair that own C++ objects) or Rf_error's longjmp
+// (for the plain entry points). Same reasoning as the two flavours in
+// r_llama_ptr.h.
+static llamar_sampler_handle * llamar_sampler_handle_get_(SEXP r_smpl, bool thrw) {
     if (TYPEOF(r_smpl) != EXTPTRSXP) {
+        if (thrw) llamar_error("llamaR: expected a sampler handle");
         Rf_error("llamaR: expected a sampler handle");
     }
     llamar_sampler_handle * h = (llamar_sampler_handle *) R_ExternalPtrAddr(r_smpl);
     if (!h || !h->smpl) {
+        if (thrw) llamar_error("llamaR: sampler has already been freed");
         Rf_error("llamaR: sampler has already been freed");
     }
     // A sampler owned by a chain dies with that chain; the generation snapshot
@@ -3330,15 +3417,30 @@ static llamar_sampler_handle * llamar_sampler_handle_get(SEXP r_smpl) {
     if (h->parent_life) {
         if (!h->parent_life->alive ||
             h->parent_life->generation != h->parent_generation) {
+            if (thrw) llamar_error("llamaR: sampler belonged to a chain that has been freed");
             Rf_error("llamaR: sampler belonged to a chain that has been freed");
         }
     }
     return h;
 }
 
+static llamar_sampler_handle * llamar_sampler_handle_get(SEXP r_smpl) {
+    return llamar_sampler_handle_get_(r_smpl, /* thrw = */ false);
+}
+
+static llamar_sampler_handle * llamar_sampler_handle_get_throw(SEXP r_smpl) {
+    return llamar_sampler_handle_get_(r_smpl, /* thrw = */ true);
+}
+
 static llamar_sampler_handle * llamar_chain_handle_get(SEXP r_chain) {
     llamar_sampler_handle * h = llamar_sampler_handle_get(r_chain);
     if (!h->is_chain) Rf_error("llamaR: expected a sampler chain");
+    return h;
+}
+
+static llamar_sampler_handle * llamar_chain_handle_get_throw(SEXP r_chain) {
+    llamar_sampler_handle * h = llamar_sampler_handle_get_throw(r_chain);
+    if (!h->is_chain) llamar_error("llamaR: expected a sampler chain");
     return h;
 }
 
@@ -3362,12 +3464,13 @@ extern "C" SEXP r_llama_sampler_chain_new(SEXP r_no_perf) {
 // binding llama_sampler_init(), which exists to implement new samplers in C and
 // would need an R callback in the decode loop to be useful from R.
 extern "C" SEXP r_llama_sampler_new(SEXP r_kind, SEXP r_args, SEXP r_model) {
+    LLAMAR_ENTRYPOINT_BEGIN
     const char * kind = CHAR(STRING_ELT(r_kind, 0));
 
     const llama_model * model = NULL;
     const llama_vocab * vocab = NULL;
     if (!Rf_isNull(r_model)) {
-        model = llamar_model_arg(r_model);
+        model = llamar_model_arg_throw(r_model);
         vocab = llama_model_get_vocab(model);
     }
 
@@ -3398,23 +3501,23 @@ extern "C" SEXP r_llama_sampler_new(SEXP r_kind, SEXP r_args, SEXP r_model) {
     else if (strcmp(kind, "mirostat_v2") == 0) s = llama_sampler_init_mirostat_v2(
                                                        p.seed, p.mirostat_tau, p.mirostat_eta);
     else if (strcmp(kind, "mirostat")    == 0) {
-        if (!vocab) Rf_error("llamaR: sampler '%s' requires a model", kind);
+        if (!vocab) llamar_error("llamaR: sampler '%s' requires a model", kind);
         s = llama_sampler_init_mirostat(llama_vocab_n_tokens(vocab), p.seed,
                                         p.mirostat_tau, p.mirostat_eta, 100);
     }
     else if (strcmp(kind, "infill")      == 0) {
-        if (!vocab) Rf_error("llamaR: sampler '%s' requires a model", kind);
+        if (!vocab) llamar_error("llamaR: sampler '%s' requires a model", kind);
         s = llama_sampler_init_infill(vocab);
     }
     else if (strcmp(kind, "logit_bias")  == 0) {
-        if (!vocab) Rf_error("llamaR: sampler '%s' requires a model", kind);
-        if (p.logit_bias.empty()) Rf_error("llamaR: sampler 'logit_bias' needs a logit_bias argument");
+        if (!vocab) llamar_error("llamaR: sampler '%s' requires a model", kind);
+        if (p.logit_bias.empty()) llamar_error("llamaR: sampler 'logit_bias' needs a logit_bias argument");
         s = llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab),
                                           (int32_t) p.logit_bias.size(),
                                           p.logit_bias.data());
     }
     else if (strcmp(kind, "dry")         == 0) {
-        if (!model) Rf_error("llamaR: sampler '%s' requires a model", kind);
+        if (!model) llamar_error("llamaR: sampler '%s' requires a model", kind);
         std::vector<const char *> breakers;
         breakers.reserve(p.dry_sequence_breakers.size());
         for (const auto & b : p.dry_sequence_breakers) breakers.push_back(b.c_str());
@@ -3424,11 +3527,12 @@ extern "C" SEXP r_llama_sampler_new(SEXP r_kind, SEXP r_args, SEXP r_model) {
                                    breakers.data(), breakers.size());
     }
     else {
-        Rf_error("llamaR: unknown sampler kind '%s'", kind);
+        llamar_error("llamaR: unknown sampler kind '%s'", kind);
     }
 
-    if (!s) Rf_error("llamaR: failed to create sampler '%s'", kind);
+    if (!s) llamar_error("llamaR: failed to create sampler '%s'", kind);
     return llamar_new_sampler_handle(s, true, false);
+    LLAMAR_ENTRYPOINT_END
 }
 
 // Build a full chain from a llama_sampler_params() list, so the declarative
@@ -3437,7 +3541,8 @@ extern "C" SEXP r_llama_sampler_chain_from_params(SEXP r_ctx, SEXP r_params,
                                                   SEXP r_grammar,
                                                   SEXP r_trigger_patterns,
                                                   SEXP r_trigger_tokens) {
-    llama_context * ctx = llamar_ctx_arg(r_ctx);
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
 
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -3447,12 +3552,13 @@ extern "C" SEXP r_llama_sampler_chain_from_params(SEXP r_ctx, SEXP r_params,
 
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler * chain = llama_sampler_chain_init(sparams);
-    if (!chain) Rf_error("llamaR: failed to create sampler chain");
+    if (!chain) llamar_error("llamaR: failed to create sampler chain");
 
     llamar_build_sampler_chain(chain, model, vocab, p, p.seed, grammar,
                                r_trigger_patterns, r_trigger_tokens);
 
     return llamar_new_sampler_handle(chain, true, true);
+    LLAMAR_ENTRYPOINT_END
 }
 
 extern "C" SEXP r_llama_sampler_chain_add(SEXP r_chain, SEXP r_smpl) {
