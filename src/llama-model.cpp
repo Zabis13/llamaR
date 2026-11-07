@@ -618,6 +618,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     ggml_backend_meta_split_state split_state;
     memset(&split_state, 0, sizeof(split_state));
+    // [llamaR] ggml 0.27 added nr[] (per-segment repeat count) to the split
+    // state and multiplies every ne by it (ne_sum += ne * nr[s]); this
+    // function predates the field, so the memset left nr = 0 and the meta
+    // backend asserted ne_sum == ne on the first split weight. Each segment
+    // occurs once here.
+    for (size_t s = 0; s < sizeof(split_state.nr) / sizeof(split_state.nr[0]); s++) {
+        split_state.nr[s] = 1;
+    }
     tensor_config tc = get_tensor_config();
     split_state.axis = tc.axis;
     if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {

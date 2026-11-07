@@ -7,7 +7,7 @@
 # file is listed in tests/testthat.R `heavy`. Run with NOT_CRAN=true.
 # ============================================================
 
-MODEL_PATH <- "/mnt/Data2/DS_projects/llm_models/tiny-mistral-test-Q2_K.gguf"
+MODEL_PATH <- "/mnt/Data3/DS_Data/llm_models/tiny-mistral-test-Q2_K.gguf"
 
 skip_if_no_model <- function() {
     if (!file.exists(MODEL_PATH)) skip("test model not available")

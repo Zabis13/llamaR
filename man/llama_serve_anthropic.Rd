@@ -38,7 +38,9 @@ further for long sessions if the model supports it.}
 \item{split_mode}{Multi-GPU split strategy, passed to
 \code{\link{llama_load_model}}: \code{"layer"} (default) splits the model
 across all GPUs by layer, \code{"none"} loads it whole onto a single GPU,
-\code{"row"} splits tensors by row. On a multi-GPU host the \code{"layer"}
+\code{"row"} splits tensors by row (on Vulkan: same as \code{"layer"}),
+\code{"tensor"} uses the meta backend (see \code{\link{llama_load_model}}).
+On a multi-GPU host the \code{"layer"}
 default can hang on the Vulkan backend (cross-device copies); use
 \code{"none"} to pin the model to one card when it fits in that card's VRAM.}
 

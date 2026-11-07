@@ -27,8 +27,19 @@ available, falls back to CPU with a warning.}
 \code{\link{llama_backend_devices}}. Multiple devices enable multi-GPU split.}
 
 \item{split_mode}{Multi-GPU split strategy: \code{"none"} (single GPU),
-\code{"layer"} (split layers across GPUs, default), or \code{"row"}
-(tensor-parallel across GPUs).}
+\code{"layer"} (split layers across GPUs, default), \code{"row"}, or
+\code{"tensor"}. \code{"row"} needs a backend that offers a split buffer
+type; Vulkan does not, so on Vulkan it silently behaves like
+\code{"layer"}. \code{"tensor"} is real tensor parallelism through
+ggml's meta backend: every weight is split across \code{devices} and
+each layer runs on all of them at once, with the reductions between
+devices inserted automatically. It requires flash attention (enabled
+automatically by \code{llama_new_context(flash_attn = "auto")}), does not
+support a quantized KV cache, and is not available for every
+architecture (Llama, Qwen and most dense models are supported; Mamba,
+T5, DeepSeek2 and some others are refused at load time). Cross-device
+traffic goes through host memory on Vulkan, so it pays off only when the
+model does not fit on one card.}
 
 \item{use_mmap}{Logical; map model file into memory (default \code{TRUE}).}
 

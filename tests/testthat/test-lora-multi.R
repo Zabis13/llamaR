@@ -11,8 +11,8 @@
 # adapter file exists.
 # ============================================================
 
-MODEL_PATH <- "/mnt/Data2/DS_projects/llm_models/tiny-mistral-test-Q2_K.gguf"
-LORA_PATH  <- "/mnt/Data2/DS_projects/llm_models/test-lora-adapter.gguf"
+MODEL_PATH <- "/mnt/Data3/DS_Data/llm_models/tiny-mistral-test-Q2_K.gguf"
+LORA_PATH  <- "/mnt/Data3/DS_Data/llm_models/test-lora-adapter.gguf"
 
 skip_if_no_lora <- function() {
     if (!file.exists(MODEL_PATH)) skip("test model not available")

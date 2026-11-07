@@ -7,8 +7,8 @@
 
 # A multimodal text model + its paired projector (mmproj). Both must exist to
 # exercise the real pipeline. Point these at a local VL/OCR model when available.
-MM_MODEL_PATH  <- "/mnt/Data2/DS_projects/llm_models/mmproj-test-model.gguf"
-MM_MMPROJ_PATH <- "/mnt/Data2/DS_projects/llm_models/mmproj-test-proj.gguf"
+MM_MODEL_PATH  <- "/mnt/Data3/DS_Data/llm_models/mmproj-test-model.gguf"
+MM_MMPROJ_PATH <- "/mnt/Data3/DS_Data/llm_models/mmproj-test-proj.gguf"
 # Any small test image; the one shipped with upstream llama.cpp works.
 MM_IMAGE_PATH  <- "/mnt/Data2/DS_projects/llama.cpp-master/tools/mtmd/test-1.jpeg"
 
