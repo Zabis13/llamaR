@@ -244,3 +244,19 @@ test_that(".anthropic_to_messages drops image blocks when vision is off (no mark
     expect_false(grepl("__media__", msgs[[length(msgs)]]$content))
     expect_null(attr(msgs, "image_paths"))
 })
+
+test_that("stop sequences spanning tokens are withheld from the client", {
+    cut <- llamaR:::.anthropic_stop_chunk
+    part <- cut("Привет ST", c("STOP", "END"))
+    expect_identical(part$text, "Привет ")
+    expect_identical(part$pending, "ST")
+    last <- cut(paste0(part$pending, "OP ignored END"), c("STOP", "END"))
+    expect_identical(last$text, "")
+    expect_identical(last$stop, "STOP")
+    expect_identical(cut("STX", "STOP")$text, "STX")
+})
+
+test_that("repeat4 counts duplicate overlapping token windows", {
+    expect_equal(llamaR:::.anthropic_repeat4(1:200), 0)
+    expect_equal(llamaR:::.anthropic_repeat4(rep(1:2, 100)), 195/197)
+})

@@ -1,4 +1,5 @@
 #include "json-schema-to-grammar.h"
+#include "r_grammar_timing.h"
 #include "common.h"
 
 #include <nlohmann/json.hpp>
@@ -274,7 +275,6 @@ std::unordered_map<char, std::string> GRAMMAR_LITERAL_ESCAPES = {
     {'\r', "\\r"}, {'\n', "\\n"}, {'"', "\\\""}, {'-', "\\-"}, {']', "\\]"}, {'\\', "\\\\"}
 };
 
-std::unordered_set<char> NON_LITERAL_SET = {'|', '.', '(', ')', '[', ']', '{', '}', '*', '+', '?'};
 std::unordered_set<char> ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS = {'^', '$', '.', '[', ']', '(', ')', '|', '{', '}', '*', '+', '?'};
 
 static std::string replacePattern(const std::string & input, const std::regex & regex, const std::function<std::string(const std::smatch  &)> & replacement) {
@@ -342,11 +342,30 @@ private:
     }
 
     std::string _visit_pattern(const std::string & pattern, const std::string & name) {
-        if (!(pattern.front() == '^' && pattern.back() == '$')) {
-            _errors.push_back("Pattern must start with '^' and end with '$'");
-            return "";
+        // [llamaR patch] JSON Schema patterns search within the string.
+        // Only unescaped outer anchors suppress the corresponding char*.
+        auto invalid = [&](const std::string & why) {
+            return std::invalid_argument("Invalid pattern for " + name + ": " + why);
+        };
+        static const std::map<char, std::string> classes = {
+            {'d', "0-9"}, {'D', "^0-9"},
+            {'w', "A-Za-z0-9_"}, {'W', "^A-Za-z0-9_"},
+            {'s', R"(\x09-\x0D \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF)"},
+            {'S', R"(^\x09-\x0D \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF)"},
+        };
+        const bool anchored_start = !pattern.empty() && pattern.front() == '^';
+        size_t slashes = 0;
+        while (pattern.size() > slashes + 1 && pattern[pattern.size()-2-slashes] == '\\') ++slashes;
+        const bool anchored_end = !pattern.empty() && pattern.back() == '$' && slashes % 2 == 0;
+        const std::string sub_pattern = pattern.substr(anchored_start,
+            pattern.size() - anchored_start - anchored_end);
+        if (!anchored_start || !anchored_end) {
+            _add_primitive("char", PRIMITIVE_RULES.at("char"));
         }
-        std::string sub_pattern = pattern.substr(1, pattern.length() - 2);
+        if (sub_pattern.empty()) {
+            return _add_rule(name, anchored_start && anchored_end ?
+                "\"\\\"\\\"\" space" : "\"\\\"\" char* \"\\\"\" space");
+        }
         std::unordered_map<std::string, std::string> sub_rule_ids;
 
         size_t i = 0;
@@ -406,20 +425,40 @@ private:
 
             while (i < length) {
                 char c = sub_pattern[i];
-                if (c == '.') {
+                if ((c == '*' || c == '+' || c == '?' || c == '{') &&
+                    (seq.empty() || seq.back().first == "|")) {
+                    throw invalid("quantifier without an operand");
+                }
+                if (c == '\\') {
+                    if (++i == length) throw invalid("trailing backslash");
+                    const char escape = sub_pattern[i++];
+                    const auto cls = classes.find(escape);
+                    if (cls != classes.end()) {
+                        seq.emplace_back("[" + cls->second + "]", false);
+                    } else if (ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.count(escape) || escape == '/') {
+                        seq.emplace_back(std::string(1, escape), true);
+                    } else if (std::string("nrt\\\"xu").find(escape) != std::string::npos) {
+                        const size_t digits = escape == 'x' ? 2 : escape == 'u' ? 4 : 0;
+                        const auto hex = sub_pattern.substr(i, digits);
+                        if (hex.size() != digits || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+                            throw invalid("invalid hexadecimal escape");
+                        }
+                        seq.emplace_back(sub_pattern.substr(i-2, 2+digits), true);
+                        i += digits;
+                    } else {
+                        throw invalid(std::string("unsupported escape \\") + escape);
+                    }
+                } else if (c == '.') {
                     seq.emplace_back(get_dot(), false);
                     i++;
                 } else if (c == '(') {
                     i++;
-                    if (i < length) {
-                        if (sub_pattern[i] == '?') {
-                            _warnings.push_back("Unsupported pattern syntax");
-                        }
-                    }
+                    if (sub_pattern.compare(i, 2, "?:") == 0) i += 2;
+                    else if (i < length && sub_pattern[i] == '?') throw invalid("unsupported group (?...)");
                     seq.emplace_back("(" + to_rule(transform()) + ")", false);
                 } else if (c == ')') {
                     i++;
-                    if (start > 0 && sub_pattern[start - 1] != '(') {
+                    if (start == 0) {
                         _errors.push_back("Unbalanced parentheses");
                     }
                     return join_seq();
@@ -428,7 +467,14 @@ private:
                     i++;
                     while (i < length && sub_pattern[i] != ']') {
                         if (sub_pattern[i] == '\\') {
-                            square_brackets += sub_pattern.substr(i, 2);
+                            if (i + 1 >= length) throw invalid("trailing backslash in class");
+                            const auto cls = classes.find(sub_pattern[i+1]);
+                            if (cls != classes.end()) {
+                                if (cls->second.front() == '^') throw invalid("negated shorthand inside class");
+                                square_brackets += cls->second;
+                            } else {
+                                square_brackets += sub_pattern.substr(i, 2);
+                            }
                             i += 2;
                         } else {
                             square_brackets += sub_pattern[i];
@@ -498,40 +544,21 @@ private:
                     );
                     seq.back().second = false;
                 } else {
-                    std::string literal;
-                    auto is_non_literal = [&](char c) {
-                        return NON_LITERAL_SET.find(c) != NON_LITERAL_SET.end();
-                    };
-                    while (i < length) {
-                        if (sub_pattern[i] == '\\' && i < length - 1) {
-                            char next = sub_pattern[i + 1];
-                            if (ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.find(next) != ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.end()) {
-                                i++;
-                                literal += sub_pattern[i];
-                                i++;
-                            } else {
-                                literal += sub_pattern.substr(i, 2);
-                                i += 2;
-                            }
-                        } else if (sub_pattern[i] == '"') {
-                            literal += "\\\"";
-                            i++;
-                        } else if (!is_non_literal(sub_pattern[i]) &&
-                                (i == length - 1 || literal.empty() || sub_pattern[i + 1] == '.' || !is_non_literal(sub_pattern[i + 1]))) {
-                            literal += sub_pattern[i];
-                            i++;
-                        } else {
-                            break;
-                        }
+                    if (c == ']' || c == '}' || c == '^' || c == '$') {
+                        throw invalid("unexpected metacharacter");
                     }
-                    if (!literal.empty()) {
-                        seq.emplace_back(literal, true);
-                    }
+                    // Keep each atom separate until quantifiers are applied.
+                    const size_t begin = i++;
+                    while (i < length && (sub_pattern[i] & 0xc0) == 0x80) ++i;
+                    seq.emplace_back(c == '"' ? "\\\"" : sub_pattern.substr(begin, i-begin), true);
                 }
             }
+            if (start != 0) throw invalid("unclosed group");
             return join_seq();
         };
-        return _add_rule(name, "\"\\\"\" (" + to_rule(transform()) + ") \"\\\"\" space");
+        const std::string prefix = anchored_start ? "" : "char* ";
+        const std::string suffix = anchored_end ? "" : " char*";
+        return _add_rule(name, "\"\\\"\" " + prefix + "(" + to_rule(transform()) + ")" + suffix + " \"\\\"\" space");
     }
 
     /*
@@ -1151,6 +1178,7 @@ std::string json_schema_to_grammar(const json & schema, bool force_gbnf) {
 }
 
 std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb, const common_grammar_options & options) {
+    llamar_timing::timer timing{llamar_timing::build_s};
     common_schema_converter converter([&](const std::string &) { return json(); }, options.dotall);
     common_grammar_builder builder {
         /* .add_rule = */ [&](const std::string & name, const std::string & rule) {

@@ -188,7 +188,7 @@ void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, 
             std::vector<std::string> tool_rules;
             for (const auto & tool : tools) {
                 if (!tool.contains("type") || tool.at("type") != "function" || !tool.contains("function")) {
-                    LOG_WRN("Skipping tool without function: %s", tool.dump(2).c_str());
+                    LOG_WRN("Skipping tool without function\n");
                     continue;
                 }
                 const auto & function = tool.at("function");

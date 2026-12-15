@@ -14,14 +14,14 @@ skip_if_no_model <- function() {
 }
 
 # Spawn a server, wait for /v1/models to answer 200, return base_url + handle.
-.spawn_anthropic <- function(port, n_ctx = 1024L) {
+.spawn_anthropic <- function(port, n_ctx = 1024L, model_path = MODEL_PATH) {
     server <- callr::r_bg(
         function(model_path, port, n_ctx) {
             library(llamaR)
             llama_serve_anthropic(model_path, port = port, n_ctx = n_ctx,
                                   model_id = "test-model")
         },
-        args = list(MODEL_PATH, port, n_ctx))
+        args = list(model_path, port, n_ctx))
 
     base_url <- sprintf("http://127.0.0.1:%d", port)
     deadline <- Sys.time() + 60
@@ -107,4 +107,120 @@ test_that("llama_serve_anthropic streams the Anthropic SSE event sequence", {
     expect_true(grepl("event: message_start",       blob, fixed = TRUE))
     expect_true(grepl("event: content_block_delta", blob, fixed = TRUE))
     expect_true(grepl("event: message_stop",        blob, fixed = TRUE))
+})
+
+test_that("invalid tool grammar returns 400 before SSE and the next request succeeds", {
+    path <- Sys.getenv("LLAMAR_MINISTRAL_MODEL",
+        "/mnt/Data3/DS_Data/llm_models/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf")
+    skip_if_not(file.exists(path))
+    skip_if_not_installed("callr")
+    skip_if_not_installed("drogonR")
+    skip_if_not_installed("curl")
+    srv <- .spawn_anthropic(19485L, n_ctx = 2048L, model_path = path)
+    on.exit(srv$server$kill())
+    post <- function(pattern, stream = FALSE, private = FALSE) {
+        field <- if (private) "PrivateFieldMarker" else "contract"
+        tool <- if (private) "PrivateToolMarker" else "Artifact"
+        props <- list(list(type = "string", pattern = pattern))
+        names(props) <- field
+        schema <- list(type = "object", properties = props)
+        body <- list(messages = list(list(role = "user", content = "Hi")),
+                     max_tokens = 2L, stream = stream,
+                     tools = list(list(name = tool, description = "test", input_schema = schema)))
+        h <- curl::new_handle(postfields = as.character(jsonlite::toJSON(body, auto_unbox = TRUE)),
+                              timeout = 60)
+        curl::handle_setheaders(h, "Content-Type" = "application/json")
+        curl::curl_fetch_memory(paste0(srv$base_url, "/v1/messages"), handle = h)
+    }
+    # Unknown escape inside a bracket expression reaches the GBNF parser.
+    markers <- "Private(Tool|Field|Schema|Suffix)Marker"
+    bad <- post("^PrivateSchemaMarker[\\q]PrivateSuffixMarker$", TRUE, private = TRUE)
+    expect_equal(bad$status_code, 400L)
+    expect_match(rawToChar(bad$content), "invalid GBNF")
+    expect_false(grepl(markers, rawToChar(bad$content)))
+    unsupported <- post("^(?=PrivateSchemaMarker)$", private = TRUE)
+    expect_equal(unsupported$status_code, 400L)
+    expect_false(grepl(markers, rawToChar(unsupported$content)))
+    expect_true(srv$server$is_alive())
+    good <- post("^(0|[1-9]\\d{0,3})\\.(0|[1-9]\\d{0,4})\\.(0|[1-9]\\d{0,5})$")
+    expect_equal(good$status_code, 200L)
+    expect_equal(jsonlite::fromJSON(rawToChar(good$content))$type, "message")
+    logs <- srv$server$read_error_lines()
+    expect_true(any(grepl("GBNF: unknown escape offset=[0-9]+ bytes=[0-9]+ hash=[0-9a-f]+", logs)))
+    expect_false(any(grepl(markers, logs)))
+    expect_true(any(grepl("ENQUEUE .*grammar_build_s=.*grammar_compile_s=", logs)))
+    expect_true(any(grepl("RECEIVE accept_epoch_s=[0-9]+.*queue_in_s=[0-9]+", logs)))
+    expect_true(any(grepl("FINISH .*output_tokens=.*timing_ok=TRUE", logs)))
+})
+
+# Drive the real stream callback without opening a socket.
+test_that("cancelled prefill and waiters release the queue; logs contain metrics only", {
+    skip_if_no_model()
+    skip_if_not_installed("drogonR")
+    skip_if_not_installed("testthat", "3.2.0")
+    handler <- NULL
+    local_mocked_bindings(
+        dr_post = function(app, path, callback) { handler <<- callback; app },
+        dr_body = function(req, as) req, dr_serve = function(...) NULL,
+        dr_stop = function() NULL, dr_running = function() FALSE, .package = "drogonR")
+    llama_serve_anthropic(MODEL_PATH, n_ctx = 4096L, n_gpu_layers = 0L)
+    submit <- function(text, limit = 50L, stream = FALSE) {
+        req <- jsonlite::toJSON(list(messages = list(list(role = "user", content = text)),
+            max_tokens = limit, stream = stream), auto_unbox = TRUE)
+        now <- as.numeric(Sys.time())
+        # Keep-alive connection, idle for most of its lifetime.
+        attr(req, "accepted_at") <- now - 60
+        attr(req, "request_start") <- now - 0.125
+        attr(req, "enqueued_at") <- now - 0.100
+        handler(req)
+    }
+    pump <- function(x, cancel = FALSE) x$next_chunk(x$state, cancel)
+    logs <- capture.output({
+        a <- submit(strrep(" hello", 1500))
+        expect_false(pump(a)$done)
+        expect_identical(a$state$phase, "prefill")
+        b <- submit("secret")
+        c <- submit("secret", stream = TRUE)
+        expect_true(pump(b, TRUE)$done)
+        expect_true(pump(a, TRUE)$done)
+        expect_false(pump(c)$done)
+        expect_identical(c$state$phase, "text")
+        expect_false(pump(c)$done)
+        expect_equal(c$state$n, 1L)
+        expect_true(pump(c, TRUE)$done)
+        d <- submit("secret")
+        for (i in 1:60) {
+            res <- pump(d)
+            if (res$done) break
+        }
+        expect_true(res$done)
+        expect_equal(jsonlite::fromJSON(res$chunk)$type, "message")
+    }, type = "message")
+    expect_equal(sum(grepl("] RECEIVE", logs, fixed = TRUE)), 4L)
+    expect_true(any(grepl("ENQUEUE .*input_tokens=.*max_tokens=50 n_ctx=4096", logs)))
+    expect_true(any(grepl("FINISH .*wait_s=.*grammar_build_s=.*grammar_compile_s=.*total_s=", logs)))
+    expect_true(any(grepl("ACQUIRE wait_s=", logs)))
+    expect_true(any(grepl("GENERATION prefill_s=", logs)))
+    expect_true(any(grepl("phase=prefill .*prefilled=2048", logs)))
+    completed <- grep("FINISH ", logs, value = TRUE)
+    expect_length(completed, 4L)
+    for (line in completed) {
+        fields <- strsplit(line, " ", fixed = TRUE)[[1L]]
+        field <- function(key) {
+            item <- fields[startsWith(fields, paste0(key, "="))]
+            as.numeric(sub("^[^=]+=", "", item))
+        }
+        parts <- vapply(c("queue_in_s", "prepare_s", "wait_s", "acquire_s",
+                          "prefill_s", "sampler_setup_s", "generation_s", "finalize_s"),
+                        field, numeric(1))
+        expect_gte(parts[["queue_in_s"]], 0.124)
+        expect_lt(parts[["queue_in_s"]], 60)
+        expect_lte(abs(sum(parts) - field("total_s")), 0.010)
+        expect_match(line, "timing_ok=TRUE", fixed = TRUE)
+    }
+    expect_true(any(grepl("tokens_per_s=.*repeat4=", logs)))
+    expect_false(any(grepl("secret", logs)))
+    expect_equal(sum(grepl("stop_reason=client_cancelled", logs)), 3L)
+    expect_true(any(grepl("PROGRESS output_tokens=50", logs)))
+    expect_true(any(grepl("stop_reason=max_tokens", logs)))
 })

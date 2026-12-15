@@ -78,3 +78,33 @@ test_that("llama_chat_build accepts tool definitions and a grammar", {
     # a tool-enabled build should expose grammar / lazy-trigger metadata.
     expect_true("grammar" %in% names(built))
 })
+
+test_that("schema regex classes become valid GBNF and bad samplers fail safely", {
+    skip_if_no_model()
+    model <- llama_load_model(MODEL_PATH, n_gpu_layers = 0L)
+    ctx <- llama_new_context(model, n_ctx = 512L)
+    on.exit({ llama_free_context(ctx); llama_free_model(model) })
+    params <- llama_sampler_params()
+    grammar <- function(pattern) {
+        schema <- jsonlite::toJSON(list(type = "string", pattern = pattern), auto_unbox = TRUE)
+        llama_chat_build(model, list(list(role = "user", content = "Hi")),
+                         json_schema = schema)$grammar
+    }
+    for (trigger in list(NULL, "start")) {
+        expect_error(llama_sampler_chain_from_params(ctx, params, 'root ::= "\\q"',
+                                                     trigger_patterns = trigger),
+                     "invalid GBNF")
+    }
+    expect_match(grammar("\\d+"), "char* ([0-9]+) char*", fixed = TRUE)
+    g <- grammar("^\\d+\\D\\w+\\W\\s\\S[\\d_]+$")
+    for (cls in c("[0-9]+", "[^0-9]", "[A-Za-z0-9_]+", "[^A-Za-z0-9_]",
+                  "[\\x09-\\x0D ", "[^\\x09-\\x0D ", "[0-9_]+")) {
+        expect_match(g, cls, fixed = TRUE)
+    }
+    for (valid in c(g, grammar("^(0|[1-9]\\d{0,3})\\.[0-9]+$"), grammar("\\d+"))) {
+        llama_sampler_free(llama_sampler_chain_from_params(ctx, params, valid))
+    }
+    for (bad in c("\\b", "(?=x)", "\\p{L}", "abc\\", "+", "[", "\\xG0")) {
+        expect_error(grammar(bad), "Invalid pattern|conversion failed")
+    }
+})

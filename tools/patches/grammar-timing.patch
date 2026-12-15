@@ -1,0 +1,16 @@
+diff --git a/src/json-schema-to-grammar.cpp b/src/json-schema-to-grammar.cpp
+--- a/src/json-schema-to-grammar.cpp
++++ b/src/json-schema-to-grammar.cpp
+@@ -1,3 +1,4 @@
+ #include "json-schema-to-grammar.h"
++#include "r_grammar_timing.h"
+ #include "common.h"
+ 
+@@ -1177,6 +1178,7 @@
+ }
+ 
+ std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb, const common_grammar_options & options) {
++    llamar_timing::timer timing{llamar_timing::build_s};
+     common_schema_converter converter([&](const std::string &) { return json(); }, options.dotall);
+     common_grammar_builder builder {
+         /* .add_rule = */ [&](const std::string & name, const std::string & rule) {

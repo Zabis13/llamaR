@@ -16,6 +16,9 @@
 #   bash claude_code_launcher.sh                  # text (Qwen3.5) + vision (Qwen2-VL)
 #   VISION_MODEL= MMPROJ= bash claude_code_launcher.sh   # text-only (no vision)
 #   bash claude_code_launcher.sh /models/other.gguf 11435  # different text model
+#   LLAMAR_TRACE_TOKENS=862 bash claude_code_launcher.sh /models/other.gguf
+# Diagnostic mode accepts one matching text request (temperature 0, seed 42,
+# penalty 1). Other requests get HTTP 400. The private trace contains the prompt.
 
 set -u
 
@@ -52,7 +55,7 @@ CLAUDE_ARGS=()
 [ "${1:-}" = "--" ] && { shift; CLAUDE_ARGS=("$@"); }
 
 BASE="http://127.0.0.1:${PORT}"
-LOG="/tmp/llamar_anthropic_${PORT}.log"
+LOG_DIR="${HOME:?HOME is required}/.local/state/llamaR"
 TIMEOUT=300   # large GGUF models can take minutes to load
 
 if [ ! -f "$MODEL" ]; then
@@ -85,6 +88,13 @@ if [ -n "$(port_listener)" ]; then
   echo "     bash $(basename "$0") \"$MODEL\" <other-port>" >&2
   exit 1
 fi
+
+# mktemp creates the file exclusively with user-only permissions. Keep its
+# random name in a private directory, including when Claude Code restarts.
+mkdir -p -m 700 -- "$LOG_DIR" || exit 1
+[[ -O "$LOG_DIR" && ! -L "$LOG_DIR" ]] || exit 1
+chmod 700 -- "$LOG_DIR" || exit 1
+LOG="$(mktemp -- "$LOG_DIR/anthropic_${PORT}.XXXXXXXX.log")" || exit 1
 
 echo ">> starting llamaR Anthropic server"
 echo "   model: $(basename "$MODEL")"

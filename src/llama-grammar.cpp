@@ -7,10 +7,28 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <string_view>
 #include <set>
 #include <stdexcept>
 
 #define MAX_REPETITION_THRESHOLD 2000
+
+namespace {
+// Only fixed diagnostics may cross the logging boundary. A parser exception
+// can otherwise carry an entire client-supplied suffix or a private rule name.
+struct grammar_syntax_error : std::runtime_error {
+    const char * at;
+    grammar_syntax_error(const char * message, const char * at)
+        : std::runtime_error(message), at(at) {}
+};
+
+void log_grammar_error(const char * src, const char * message, const char * at = nullptr) {
+    const std::string_view grammar(src);
+    fprintf(stderr, "GBNF: %s offset=%td bytes=%zu hash=%zx\n", message,
+            at ? at - src : -1, grammar.size(), std::hash<std::string_view>{}(grammar));
+}
+}
 //
 // helpers
 //
@@ -117,7 +135,7 @@ static std::pair<uint32_t, const char *> parse_hex(const char * src, int size) {
         }
     }
     if (pos != end) {
-        throw std::runtime_error("expecting " + std::to_string(size) + " hex chars at " + src);
+        throw grammar_syntax_error("invalid hex escape", pos);
     }
     return std::make_pair(value, pos);
 }
@@ -143,7 +161,7 @@ static const char * parse_name(const char * src) {
         pos++;
     }
     if (pos == src) {
-        throw std::runtime_error(std::string("expecting name at ") + src);
+        throw grammar_syntax_error("expected name", src);
     }
     return pos;
 }
@@ -154,7 +172,7 @@ static const char * parse_int(const char * src) {
         pos++;
     }
     if (pos == src) {
-        throw std::runtime_error(std::string("expecting integer at ") + src);
+        throw grammar_syntax_error("expected integer", src);
     }
     return pos;
 }
@@ -174,18 +192,18 @@ static std::pair<uint32_t, const char *> parse_char(const char * src) {
             case ']':
                       return std::make_pair(src[1], src + 2);
             default:
-                      throw std::runtime_error(std::string("unknown escape at ") + src);
+                      throw grammar_syntax_error("unknown escape", src);
         }
     } else if (*src) {
         return decode_utf8(src);
     }
-    throw std::runtime_error("unexpected end of input");
+    throw grammar_syntax_error("unexpected end of input", src);
 }
 
 static std::pair<uint32_t, const char *> parse_token(const llama_vocab * vocab, const char * src) {
     const char * pos = src;
     if (*pos != '<') {
-        throw std::runtime_error(std::string("expecting '<' at ") + pos);
+        throw grammar_syntax_error("expected '<'", pos);
     }
     pos++;
 
@@ -196,18 +214,18 @@ static std::pair<uint32_t, const char *> parse_token(const llama_vocab * vocab, 
         uint32_t token_id = std::stoul(std::string(pos, int_end - pos));
         pos = int_end;
         if (*pos != ']') {
-            throw std::runtime_error(std::string("expecting ']' at ") + pos);
+            throw grammar_syntax_error("expected ']'", pos);
         }
         pos++;
         if (*pos != '>') {
-            throw std::runtime_error(std::string("expecting '>' at ") + pos);
+            throw grammar_syntax_error("expected '>'", pos);
         }
         pos++;
         return std::make_pair(token_id, pos);
     }
 
     if (vocab == nullptr) {
-        throw std::runtime_error(std::string("no vocab to parse token at ") + src);
+        throw grammar_syntax_error("missing vocabulary", src);
     }
 
     // Parse <token> and tokenize to obtain the token id
@@ -215,7 +233,7 @@ static std::pair<uint32_t, const char *> parse_token(const llama_vocab * vocab, 
         pos++;
     }
     if (*pos != '>') {
-        throw std::runtime_error(std::string("expecting '>' at ") + pos);
+        throw grammar_syntax_error("expected '>'", pos);
     }
     pos++;
 
@@ -223,7 +241,7 @@ static std::pair<uint32_t, const char *> parse_token(const llama_vocab * vocab, 
     int32_t n_tokens = vocab->tokenize(src, static_cast<int32_t>(pos - src), tokens, 2, false, true);
     if (n_tokens != 1) {
         // must tokenize to exactly 1 token
-        throw std::runtime_error("invalid token '" + std::string(src, pos - src) + "'");
+        throw grammar_syntax_error("invalid token", src);
     }
     return std::make_pair(tokens[0], pos);
 }
@@ -421,7 +439,7 @@ const char * llama_grammar_parser::parse_sequence(
     auto handle_repetitions = [&](uint64_t min_times, uint64_t max_times) {
         bool no_max = max_times == UINT64_MAX;
         if (last_sym_start == rule.size()) {
-            throw std::runtime_error(std::string("expecting preceding item to */+/?/{ at ") + pos);
+            throw grammar_syntax_error("missing operand", pos);
         }
 
         // apply transformation to previous symbol (last_sym_start to end) according to
@@ -492,7 +510,7 @@ const char * llama_grammar_parser::parse_sequence(
             n_prev_rules = 1;
             while (*pos != '"') {
                 if (!*pos) {
-                    throw std::runtime_error("unexpected end of input");
+                    throw grammar_syntax_error("unexpected end of input", pos);
                 }
                 auto char_pair = parse_char(pos);
                      pos       = char_pair.second;
@@ -510,7 +528,7 @@ const char * llama_grammar_parser::parse_sequence(
             n_prev_rules = 1;
             while (*pos != ']') {
                 if (!*pos) {
-                    throw std::runtime_error("unexpected end of input");
+                    throw grammar_syntax_error("unexpected end of input", pos);
                 }
                 auto char_pair = parse_char(pos);
                      pos       = char_pair.second;
@@ -521,7 +539,7 @@ const char * llama_grammar_parser::parse_sequence(
                 rule.push_back({type, char_pair.first});
                 if (pos[0] == '-' && pos[1] != ']') {
                     if (!pos[1]) {
-                        throw std::runtime_error("unexpected end of input");
+                        throw grammar_syntax_error("unexpected end of input", pos);
                     }
                     auto endchar_pair = parse_char(pos + 1);
                          pos          = endchar_pair.second;
@@ -559,7 +577,7 @@ const char * llama_grammar_parser::parse_sequence(
             // output reference to synthesized rule
             rule.push_back({LLAMA_GRETYPE_RULE_REF, sub_rule_id});
             if (*pos != ')') {
-                throw std::runtime_error(std::string("expecting ')' at ") + pos);
+                throw grammar_syntax_error("expected ')'", pos);
             }
             pos = parse_space(pos + 1, is_nested);
         } else if (*pos == '.') { // any char
@@ -580,7 +598,7 @@ const char * llama_grammar_parser::parse_sequence(
             pos = parse_space(pos + 1, is_nested);
 
             if (!is_digit_char(*pos)) {
-                throw std::runtime_error(std::string("expecting an int at ") + pos);
+                throw grammar_syntax_error("expected integer", pos);
             }
             const char * int_end = parse_int(pos);
             uint64_t min_times = std::stoull(std::string(pos, int_end - pos));
@@ -601,11 +619,11 @@ const char * llama_grammar_parser::parse_sequence(
                 }
 
                 if (*pos != '}') {
-                    throw std::runtime_error(std::string("expecting '}' at ") + pos);
+                    throw grammar_syntax_error("expected '}'", pos);
                 }
                 pos = parse_space(pos + 1, is_nested);
             } else {
-                throw std::runtime_error(std::string("expecting ',' at ") + pos);
+                throw grammar_syntax_error("expected ','", pos);
             }
             bool has_max = max_times != UINT64_MAX;
             if (min_times > MAX_REPETITION_THRESHOLD || (has_max && max_times > MAX_REPETITION_THRESHOLD)) {
@@ -627,7 +645,7 @@ const char * llama_grammar_parser::parse_rule(const char * src) {
     const std::string name(src, name_len);
 
     if (!(pos[0] == ':' && pos[1] == ':' && pos[2] == '=')) {
-        throw std::runtime_error(std::string("expecting ::= at ") + pos);
+        throw grammar_syntax_error("expected ::=", pos);
     }
     pos = parse_space(pos + 3, true);
 
@@ -638,7 +656,7 @@ const char * llama_grammar_parser::parse_rule(const char * src) {
     } else if (*pos == '\n') {
         pos++;
     } else if (*pos) {
-        throw std::runtime_error(std::string("expecting newline or end at ") + pos);
+        throw grammar_syntax_error("expected newline or end", pos);
     }
     return parse_space(pos, true);
 }
@@ -658,18 +676,17 @@ bool llama_grammar_parser::parse(const char * src) {
                 if (elem.type == LLAMA_GRETYPE_RULE_REF) {
                     // Ensure that the rule at that location exists
                     if (elem.value >= rules.size() || rules[elem.value].empty()) {
-                        // Get the name of the rule that is missing
-                        for (const auto & kv : symbol_ids) {
-                            if (kv.second == elem.value) {
-                                throw std::runtime_error("Undefined rule identifier '" + kv.first + "'");
-                            }
-                        }
+                        throw grammar_syntax_error("undefined rule", nullptr);
                     }
                 }
             }
         }
-    } catch (const std::exception & err) {
-        fprintf(stderr, "%s: error parsing grammar: %s\n\n%s\n", __func__, err.what(), src);
+    } catch (const grammar_syntax_error & err) {
+        log_grammar_error(src, err.what(), err.at);
+        rules.clear();
+        return false;
+    } catch (const std::exception &) {
+        log_grammar_error(src, "invalid grammar");
         rules.clear();
         return false;
     }
@@ -1165,14 +1182,17 @@ struct llama_grammar * llama_grammar_init_impl(
 
     // if there is a grammar, parse it
     // rules will be empty (default) if there are parse errors
-    if (!parser.parse(grammar_str) || parser.rules.empty()) {
-        fprintf(stderr, "%s: failed to parse grammar\n", __func__);
+    if (!parser.parse(grammar_str)) {
+        return nullptr;
+    }
+    if (parser.rules.empty()) {
+        log_grammar_error(grammar_str, "empty grammar");
         return nullptr;
     }
 
     // Ensure that the grammar contains the start symbol
     if (parser.symbol_ids.find(grammar_root) == parser.symbol_ids.end()) {
-        fprintf(stderr, "%s: grammar does not contain a '%s' symbol\n", __func__, grammar_root);
+        log_grammar_error(grammar_str, "missing start rule");
         return nullptr;
     }
 

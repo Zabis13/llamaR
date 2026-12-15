@@ -267,6 +267,55 @@
     "end_turn"
 }
 
+# Keep only a possible stop prefix across token boundaries. A complete stop
+# and any text after it must never be sent to a streaming client.
+.anthropic_stop_chunk <- function(text, stops) {
+    at <- vapply(stops, function(x) regexpr(x, text, fixed = TRUE)[1L], integer(1))
+    if (any(at > 0L)) {
+        at[at < 0L] <- .Machine$integer.max
+        k <- which.min(at)
+        return(list(text = substr(text, 1L, at[k] - 1L), pending = "", stop = stops[k]))
+    }
+    n <- nchar(text)
+    keep <- min(n, max(nchar(stops)) - 1L)
+    while (keep > 0L && !any(startsWith(stops, substring(text, n - keep + 1L)))) {
+        keep <- keep - 1L
+    }
+    list(text = substr(text, 1L, n - keep), pending = substring(text, n - keep + 1L),
+         stop = NA_character_)
+}
+
+# Fraction of overlapping four-token windows that have already occurred.
+.anthropic_repeat4 <- function(ids) {
+    if (length(ids) < 4L) return(0)
+    i <- seq_len(length(ids) - 3L)
+    mean(duplicated(paste(ids[i], ids[i+1L], ids[i+2L], ids[i+3L])))
+}
+
+.anthropic_limits <- function() {
+    number <- function(key, default, min, max = Inf, integer = FALSE) {
+        key <- paste0("LLAMAR_", key)
+        x <- suppressWarnings(as.numeric(Sys.getenv(key, as.character(default))))
+        if (!is.finite(x) || x < min || x > max ||
+            (integer && (x != floor(x) || x > .Machine$integer.max))) {
+            stop("Invalid ", key, call. = FALSE)
+        }
+        if (integer) as.integer(x) else x
+    }
+    list(cap = number("TOKEN_CAP", 4096, 1, integer = TRUE),
+         timeout = number("GEN_TIMEOUT", 180, 0.001),
+         penalty = number("REPEAT_PENALTY", 1.1, 1),
+         window = number("REPEAT_WINDOW", 200, 5, integer = TRUE),
+         threshold = number("REPEAT_THRESHOLD", 0.95, 0, 1),
+         checks = number("REPEAT_CHECKS", 3, 0, integer = TRUE),
+         trace_tokens = number("TRACE_TOKENS", 0, 0, integer = TRUE),
+         trace = number("TRACE_REQUEST", 0, 0, integer = TRUE))
+}
+
+.anthropic_repeat_streak <- function(streak, ratio, size, limits) {
+    if (size == limits$window && ratio > limits$threshold) streak + 1L else 0L
+}
+
 #' Serve an Anthropic Messages API-compatible endpoint for a local model
 #'
 #' Loads a GGUF model once and exposes it over an Anthropic Messages
@@ -374,13 +423,22 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
         stop("vision needs BOTH vision_model_path and mmproj_path (got only one).",
              call. = FALSE)
     }
+    limits <- .anthropic_limits()
+    isolated <- limits$trace_tokens > 0L
+    trace_taken <- FALSE
+    if (isolated) {
+        message(sprintf("Diagnostic mode: only one %d-token text request will run",
+                        limits$trace_tokens))
+    }
     model_id <- model_id %||% tools::file_path_sans_ext(basename(model_path))
 
     # Text model (primary): used for all non-image requests.
     model <- llama_load_model(model_path, n_gpu_layers = as.integer(n_gpu_layers),
                               split_mode = split_mode)
     ctx   <- llama_new_context(model, n_ctx = as.integer(n_ctx))
-    ctx_size <- llama_n_ctx(ctx)
+    ctx_size <- llama_n_ctx(ctx)  # one sequence per text context
+    batch_size <- llama_n_batch(ctx)
+    elapsed <- function() proc.time()[["elapsed"]]
 
     # Vision model pool member: a SEPARATE model + its own (smaller) context +
     # clip projector, loaded only when vision is enabled. Requests carrying an
@@ -415,14 +473,9 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
     # State lives in the handler closure (single R thread, so no locking needed):
     #   ctx_busy     - TRUE while a request holds the ctx and is generating.
     #   q_next       - monotonic ticket counter (next ticket to hand out).
-    #   q_head       - ticket currently allowed to acquire (head of the FIFO).
-    # A request with ticket T may acquire when !ctx_busy && T == q_head. On
-    # release it sets ctx_busy<-FALSE and bumps q_head so the next waiter runs.
-    # Tickets that give up (client disconnect before acquiring) are skipped by
-    # advancing q_head past any ticket no longer waiting (tracked in q_waiting).
-    ctx_busy  <- FALSE
-    q_next    <- 1L            # next ticket to assign
-    q_head    <- 1L            # ticket allowed to acquire the ctx now
+    # The first remaining ticket is always next, even after cancellations.
+    ctx_busy <- FALSE
+    q_next <- 1L
     q_waiting <- integer(0)    # tickets still waiting (for skip-on-disconnect)
 
     new_id <- function() paste0("msg_", paste0(
@@ -444,53 +497,164 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
     })
 
     # --- POST /v1/messages ---
-    app <- drogonR::dr_post(app, "/v1/messages", function(req) {
+    handle_messages <- function(req) {
+        entered_at <- as.numeric(Sys.time())
+        received <- elapsed()
+        # These attributes come from the I/O thread, never from client headers.
+        # A previous drogonR cannot measure time before the R callback.
+        accepted_at <- attr(req, "accepted_at", exact = TRUE) %||% NA_real_
+        request_start <- attr(req, "request_start", exact = TRUE) %||% NA_real_
+        enqueued_at <- attr(req, "enqueued_at", exact = TRUE) %||% NA_real_
+        queue_in_s <- entered_at - request_start
+        ticket <- q_next
+        q_next <<- q_next + 1L
+        log_event <- function(fmt, ...) {
+            message(format(Sys.time(), "%Y-%m-%dT%H:%M:%OS3Z", tz = "UTC"),
+                    sprintf(" [queue #%d] ", ticket), sprintf(fmt, ...))
+        }
+        log_event(paste0("RECEIVE accept_epoch_s=%.6f request_epoch_s=%.6f ",
+                         "queue_in_s=%.6f http_s=%.6f dispatch_s=%.6f"),
+                  accepted_at, request_start, queue_in_s,
+                  enqueued_at - request_start, entered_at - enqueued_at)
+        grammar <- c(0, 0)
+        # Never span a yield: another request can run on the same R thread.
+        timed_grammar <- function(expr) {
+            before <- .Call("r_llama_grammar_times")
+            on.exit(grammar <<- grammar + (.Call("r_llama_grammar_times") - before))
+            force(expr)
+        }
         # Parse with simplifyVector = FALSE so JSON arrays stay as lists rather
         # than collapsing (single-element arrays like "required":["city"] would
         # otherwise become scalars, and objects would become data.frames),
         # which keeps tool input_schema valid for the C++ JSON-schema converter.
-        body <- jsonlite::fromJSON(drogonR::dr_body(req, as = "text") %||% "null",
-                                   simplifyVector = FALSE)
-        if (is.null(body$messages)) {
+        body <- tryCatch(jsonlite::parse_json(drogonR::dr_body(req, as = "text") %||% "null",
+                                              simplifyVector = FALSE),
+                         error = function(e) NULL)
+        if (!is.list(body) || is.null(body$messages)) {
+            log_event("FINISH stop_reason=error phase=request queue_in_s=%.6f total_s=%.6f",
+                      queue_in_s, as.numeric(Sys.time()) - request_start)
             return(drogonR::dr_json(list(type = "error", error = list(
-                type = "invalid_request_error", message = "missing 'messages'")),
+                type = "invalid_request_error", message = "Invalid JSON or missing 'messages'")),
                 status = 400L))
         }
 
-        # Take a FIFO ticket. The request only touches the ctx (chat_build,
-        # tokenize, gen_begin) once it reaches the head of the queue AND the ctx is
-        # free - see the `acquire` phase in next_chunk below. Everything up to here
-        # is ctx-free, so it's safe to run on the request thread immediately.
-        ticket <- q_next
-        q_next   <<- q_next + 1L
-        q_waiting <<- c(q_waiting, ticket)
-        message(sprintf("[queue #%d] ENQUEUE (stream=%s, waiting=%d)",  # DEBUG
-                        ticket, isTRUE(body$stream), length(q_waiting)))
+        tools    <- .anthropic_tools_to_openai(body$tools)
+        tool_choice <- if (!is.null(body$tool_choice)) {
+            tc <- body$tool_choice$type %||% body$tool_choice
+            if (identical(tc, "any")) "required" else if (identical(tc, "tool")) "required" else "auto"
+        } else NULL
 
-        stream <- isTRUE(body$stream)
-        id     <- new_id()
-
-        # release_ctx(): hand the ctx to the next waiter. Called once from a
-        # terminal/cancel path. Clears ctx_busy and advances q_head past this
-        # ticket so the next FIFO waiter acquires on its following pump. Guarded
-        # `q_head <= ticket` so a late call can't rewind the head.
-        release_ctx <- function() {
-            ctx_busy <<- FALSE
-            if (q_head <= ticket) q_head <<- ticket + 1L
-            message(sprintf("[queue #%d] RELEASE ctx (head now %d)", ticket, q_head))  # DEBUG
+        # dr_stream commits HTTP 200 before the first callback. Validate tool
+        # grammars here using only the model/vocab, without touching the KV cache.
+        # Image captions change the prompt, so rebuild it after captioning.
+        requested <- as.integer(body$max_tokens %||% max_tokens)
+        if (length(requested) != 1L || is.na(requested) || requested < 1L) {
+            return(drogonR::dr_json(list(type = "error", error = list(
+                type = "invalid_request_error", message = "Invalid max_tokens")), status = 400L))
         }
-        # drop_ticket(): a waiter that never acquired (client vanished while still
-        # queued) must step out of the FIFO so it doesn't wedge waiters behind it.
-        drop_ticket <- function() {
-            q_waiting <<- setdiff(q_waiting, ticket)
-            if (q_head == ticket) q_head <<- ticket + 1L
+        stops <- as.character(unlist(body$stop_sequences, use.names = FALSE))
+        stops <- stops[nzchar(stops)]
+        # The tokenizer reads only the vocabulary. Count now, even if queued.
+        # An image caption is not available yet, so label text-only estimates.
+        pending_image <- !is.null(mctx) && any(vapply(body$messages, function(m) {
+            is.list(m$content) && any(vapply(m$content, function(b)
+                is.list(b) && identical(b$type, "image"), logical(1)))
+        }, logical(1)))
+        log_event("PREPARE")
+        built <- tryCatch(timed_grammar({
+            chat <- llama_chat_build(model, .anthropic_to_messages(body),
+                                     tools = tools, tool_choice = tool_choice,
+                                     enable_thinking = enable_thinking)
+            if (nzchar(chat$grammar)) {
+                lazy <- isTRUE(chat$grammar_lazy)
+                check <- llama_sampler_chain_from_params(
+                    ctx, llama_sampler_params(), chat$grammar,
+                    if (lazy) chat$trigger_patterns, if (lazy) chat$trigger_tokens)
+                llama_sampler_free(check)
+            }
+            chat
+        }), error = identity)
+        if (inherits(built, "error")) {
+            log_event(paste0("FINISH stop_reason=error phase=prepare grammar_build_s=%.6f ",
+                             "grammar_compile_s=%.6f queue_in_s=%.6f total_s=%.6f"),
+                      grammar[1], grammar[2], queue_in_s, as.numeric(Sys.time()) - request_start)
+            # Converter exceptions can contain rules, schemas or raw tool arguments.
+            detail <- if (startsWith(conditionMessage(built), "llamaR: invalid GBNF")) {
+                "invalid GBNF grammar. Check tool schema patterns."
+            } else {
+                "Cannot build prompt. Check messages and tool schemas."
+            }
+            return(drogonR::dr_json(list(type = "error", error = list(
+                type = "invalid_request_error", message = detail)),
+                status = 400L))
+        }
+        tokens <- llama_tokenize(ctx, built$prompt, parse_special = TRUE)
+        prompt_tokens <- length(tokens)
+        if (isolated) {
+            if (trace_taken || pending_image || prompt_tokens != limits$trace_tokens) {
+                log_event("FINISH stop_reason=diagnostic_filter input_tokens=%d total_s=%.6f",
+                          prompt_tokens, as.numeric(Sys.time()) - request_start)
+                return(drogonR::dr_json(list(type = "error", error = list(
+                    type = "invalid_request_error",
+                    message = "Request excluded by diagnostic filter.")), status = 400L))
+            }
+            trace_taken <<- TRUE
+        }
+        q_waiting <<- c(q_waiting, ticket)
+        queued <- elapsed()
+        stream <- isTRUE(body$stream)
+        id <- new_id()
+        log_event(paste0("ENQUEUE stream=%s waiting=%d input_tokens=%d max_tokens=%d ",
+                         "n_ctx=%d pending_image=%s grammar=%s prepare_s=%.3f ",
+                         "grammar_build_s=%.6f grammar_compile_s=%.6f"),
+                  stream, length(q_waiting), prompt_tokens, requested, ctx_size,
+                  pending_image, nzchar(built$grammar), queued - received, grammar[1], grammar[2])
+
+        finish <- function(reason) {
+            if (state$finished) return(invisible(NULL))
+            state$finished <- TRUE
+            if (state$acquired) ctx_busy <<- FALSE
+            else q_waiting <<- setdiff(q_waiting, ticket)
+            now <- elapsed()
+            total <- as.numeric(Sys.time()) - request_start
+            wait <- state$wait_s %||% (now - queued)
+            acquire <- if (state$acquired) (state$pre_start %||% now) - state$acquired_at else 0
+            pre <- state$prefill_s
+            if (state$phase == "prefill") pre <- now - state$pre_start
+            sampler <- if (is.null(state$sampler_start)) 0 else
+                (state$gen_start %||% now) - state$sampler_start
+            gen <- if (is.null(state$gen_start)) 0 else (state$gen_end %||% now) - state$gen_start
+            finalize <- now - (state$gen_end %||% now)
+            # Grammar timers are nested in prepare, acquire and sampler. Do not
+            # add them again. Compare elapsed phase timers with wall time.
+            phases <- c(queue_in_s, queued - received, wait, acquire, pre, sampler, gen, finalize)
+            gap_s <- total - sum(phases)
+            log_event(paste0("FINISH stop_reason=%s phase=%s input_tokens=%d max_tokens=%d ",
+                             "n_ctx=%d prefilled=%d output_tokens=%d queue_in_s=%.6f ",
+                             "prepare_s=%.6f wait_s=%.6f acquire_s=%.6f prefill_s=%.6f ",
+                             "sampler_setup_s=%.6f generation_s=%.6f finalize_s=%.6f ",
+                             "grammar_build_s=%.6f grammar_compile_s=%.6f r_s=%.6f ",
+                             "total_s=%.6f gap_s=%.6f timing_ok=%s"),
+                      reason, state$phase, prompt_tokens, requested, ctx_size, state$offset,
+                      state$n, queue_in_s, queued - received, wait, acquire, pre, sampler, gen,
+                      finalize, grammar[1], grammar[2], now - received, total, gap_s,
+                      abs(gap_s) <= 0.010 && queue_in_s >= 0)
+        }
+
+        # A guard can interrupt an incomplete tool call. Never execute it.
+        # Keep the wire stop reason compatible with Anthropic clients.
+        parse_final <- function(raw) {
+            if (is.null(state$guard)) {
+                return(llama_chat_parse(raw, format = built$format, parser = built$parser))
+            }
+            list(content = paste0(state$emitted, "\n[Generation stopped: ", state$guard, "]"),
+                 tool_calls = NULL)
         }
 
         # Build the Anthropic content array + stop_reason for a finished
         # generation. Shared by the streaming finalize and the blocking JSON body.
         build_message_body <- function(raw, n) {
-            parsed <- llama_chat_parse(raw, format = built$format,
-                                       parser = built$parser)
+            parsed <- parse_final(raw)
             blocks <- .anthropic_content_blocks(parsed, strip_thinking)
             # Never return empty content: Claude Code rejects a message with no
             # content blocks as "empty or malformed response". A thinking model
@@ -507,8 +671,8 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                 role    = "assistant",
                 model   = model_id,
                 content = blocks,
-                stop_reason   = .anthropic_stop_reason(parsed, n >= req_max),
-                stop_sequence = NA,
+                stop_reason   = if (!is.na(state$stop)) "stop_sequence" else .anthropic_stop_reason(parsed, n >= req_max),
+                stop_sequence = state$stop,
                 usage = list(input_tokens = prompt_tokens, output_tokens = n)
             )
         }
@@ -526,7 +690,7 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
         # Per-request streaming state. Both streaming and blocking requests are
         # answered through dr_stream (drogonR's only deferred-response mechanism)
         # so they serialize on the single ctx via the FIFO queue. The phase
-        # machine: wait -> acquire -> start -> text -> finalize -> done. For
+        # machine: wait -> acquire -> prefill -> start -> text -> finalize -> done. For
         # blocking requests (`stream == FALSE`) the intermediate phases emit
         # nothing; finalize sends the whole JSON message as one chunk.
         state <- new.env(parent = emptyenv())
@@ -534,6 +698,13 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
         state$n        <- 0L
         state$text     <- character(0)
         state$acquired <- FALSE
+        state$finished <- FALSE
+        state$offset <- 0L
+        state$prefill_s <- 0
+        state$recent <- integer()
+        state$streak <- 0L
+        state$pending <- ""
+        state$stop <- NA_character_
         # B2 incremental-parse streaming (tool formats): emitted = length of
         # parsed$content already sent as text_delta; tool_frozen = TRUE once the
         # partial parser first reveals a tool_call, after which text streaming
@@ -546,24 +717,22 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
         # These are filled in at acquire time (they touch the ctx, so they must
         # not run until this request owns it).
         st           <- NULL
-        prompt_tokens <- 0L
-        req_max      <- 0L
+        req_max      <- requested
         defer_stream <- FALSE   # set at acquire for GENERIC format (see below)
-        built        <- NULL
 
         next_chunk <- function(s, cancelled) {
             if (cancelled) {
                 # Client gone. If we held the ctx, end generation and release it;
                 # if we were still queued, step out of the FIFO.
-                if (isTRUE(state$acquired)) { tryCatch(llama_gen_end(st), error = function(.) NULL); release_ctx() }
-                else drop_ticket()
+                if (!is.null(st)) tryCatch(llama_gen_end(st), error = function(.) NULL)
+                finish("client_cancelled")
                 return(list(chunk = "", state = s, done = TRUE))
             }
 
           tryCatch({
             # --- wait: not our turn yet, or ctx busy. Yield with a keep-alive. ---
             if (state$phase == "wait") {
-                if (ctx_busy || q_head != ticket) {
+                if (ctx_busy || q_waiting[1L] != ticket) {
                     # Streaming clients get an SSE ping keep-alive; blocking
                     # clients can't see body bytes yet (no framing), so send "".
                     ka <- if (stream) sse("ping", list(type = "ping")) else ""
@@ -578,19 +747,15 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                 ctx_busy <<- TRUE
                 state$acquired <<- TRUE
                 q_waiting <<- setdiff(q_waiting, ticket)
-                message(sprintf("[queue #%d] ACQUIRE ctx", ticket))  # DEBUG
+                state$acquired_at <- elapsed()
+                state$wait_s <- state$acquired_at - queued
+                log_event("ACQUIRE wait_s=%.3f", state$wait_s)
 
                 # Vision: pass the media marker so image blocks are decoded and
                 # spliced into the message text; collect the decoded file paths.
                 vision_marker <- if (!is.null(mctx)) llama_mtmd_marker() else NULL
-                messages <- .anthropic_to_messages(body, marker = vision_marker)
+                messages <- if (pending_image) .anthropic_to_messages(body, marker = vision_marker)
                 img_paths <- attr(messages, "image_paths") %||% character(0)
-                tools    <- .anthropic_tools_to_openai(body$tools)
-                req_max  <<- as.integer(body$max_tokens %||% max_tokens)
-                tool_choice <- if (!is.null(body$tool_choice)) {
-                    tc <- body$tool_choice$type %||% body$tool_choice
-                    if (identical(tc, "any")) "required" else if (identical(tc, "tool")) "required" else "auto"
-                } else NULL
 
                 # output_config.effort (low|medium|high): Claude Code's reasoning-
                 # effort hint. Local GGUF models have no native effort control, so
@@ -640,13 +805,12 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                         if (!is.null(mm$content)) mm$content <- repl_marker(mm$content)
                         mm
                     })
+                    built <<- timed_grammar(llama_chat_build(model, messages, tools = tools,
+                                               tool_choice = tool_choice,
+                                               enable_thinking = enable_thinking))
+                    tokens <<- llama_tokenize(ctx, built$prompt, parse_special = TRUE)
+                    prompt_tokens <<- length(tokens)
                 }
-
-                # From here the request is text-only (image markers are now
-                # "[Image description: ...]" text), answered by the text model.
-                built <<- llama_chat_build(model, messages, tools = tools,
-                                           tool_choice = tool_choice,
-                                           enable_thinking = enable_thinking)
                 # Decide whether to defer the stream (generate silently, parse, then
                 # emit at finalize) instead of streaming text deltas live.
                 #   * GENERIC (format id 1) wraps the WHOLE reply in a JSON object
@@ -665,13 +829,12 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                 tp <- if (isTRUE(built$grammar_lazy)) built$trigger_patterns else NULL
                 tt <- if (isTRUE(built$grammar_lazy)) built$trigger_tokens   else NULL
 
-                prompt_tokens <<- length(llama_tokenize(ctx, built$prompt, parse_special = TRUE))
                 # Clients (Claude Code especially) request a very large max_tokens
                 # as an upper bound, not a demand. Clamp to what the context window
                 # leaves after the prompt, with a small margin, instead of erroring.
                 avail <- ctx_size - prompt_tokens - 8L
                 if (avail < 1L) {
-                    release_ctx()
+                    finish("context_limit")
                     emsg <- sprintf(paste0("Prompt too long: %d tokens exceed the ",
                         "%d-token context window. Restart the server with a larger ",
                         "n_ctx (e.g. N_CTX=131072 in the launcher), or compact the ",
@@ -703,19 +866,64 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                         auto_unbox = TRUE))
                     return(list(chunk = body_json, state = s, done = TRUE))
                 }
-                req_max <<- min(req_max, avail)
+                req_max <<- min(req_max, avail, limits$cap)
 
                 # Always the text model now: any image was turned into an
                 # "[Image description: ...]" text block by the VL caption step
                 # above, so generation is a normal text turn (tools/grammar incl.).
-                gen_args <- list(
-                    ctx, built$prompt, max_new_tokens = req_max,
-                    temp = as.double(body$temperature %||% 0.7),
+                sampling <- list(
+                    temp = if (isolated) 0 else as.double(body$temperature %||% 0.7),
                     top_p = as.double(body$top_p %||% 0.9),
+                    top_k = 50L, repeat_penalty = if (isolated) 1 else limits$penalty,
+                    repeat_last_n = 64L, seed = 42L)
+                log_event(paste0("SAMPLER temp=%g top_p=%g top_k=%d repeat_penalty=%g ",
+                                 "repeat_last_n=%d seed=%d format=%d cap=%d timeout_s=%g"),
+                          sampling$temp, sampling$top_p, sampling$top_k, sampling$repeat_penalty,
+                          sampling$repeat_last_n, sampling$seed, built$format, limits$cap, limits$timeout)
+                constraints <- list(
                     grammar = if (nzchar(built$grammar)) built$grammar else NULL,
                     trigger_patterns = tp, trigger_tokens = tt
                 )
-                st <<- do.call(llama_gen_begin, gen_args)
+                state$gen_args <- c(list(ctx, prompt_tokens, max_new_tokens = req_max),
+                                     sampling, constraints)
+                if (isolated || ticket == limits$trace) {
+                    path <- .trace_directory()
+                    .trace_input(path, model, ctx, list(
+                        model = normalizePath(model_path), n_ctx = ctx_size,
+                        n_gpu_layers = n_gpu_layers, split_mode = split_mode,
+                        prompt = built$prompt, tokens = tokens, format = built$format,
+                        sampling = sampling, constraints = constraints, max_tokens = req_max,
+                        flash = llama_context_flash_attn(ctx)))
+                    state$trace <- file.path(path, "server.txt")
+                    log_event("TRACE directory=%s", path)
+                }
+                state$phase <- "prefill"
+                log_event("PREFILL input_tokens=%d effective_max_tokens=%d n_ctx=%d",
+                          prompt_tokens, req_max, ctx_size)
+                state$pre_start <- elapsed()
+                llama_memory_clear(ctx)
+            }
+
+            if (state$phase == "prefill") {
+                if (prompt_tokens == 0L) stop("Prompt produced zero tokens")
+                end <- min(prompt_tokens, state$offset + batch_size)
+                .Call("r_llama_prefill_batch", ctx, tokens[seq.int(state$offset + 1L, end)])
+                state$offset <- end
+                if (end < prompt_tokens) {
+                    log_event("PREFILL prefilled=%d input_tokens=%d prefill_s=%.3f",
+                              end, prompt_tokens, elapsed() - state$pre_start)
+                    # Yield for disconnect notification between model batches.
+                    return(list(chunk = "", state = s, done = FALSE))
+                }
+                state$sampler_start <- elapsed()
+                state$prefill_s <- state$sampler_start - state$pre_start
+                state$phase <- "sampler"
+                compile_before <- grammar[2]
+                st <<- timed_grammar(do.call(llama_gen_begin_at, state$gen_args))
+                log_event("GENERATION prefill_s=%.3f sampler_setup_s=%.3f grammar_compile_s=%.6f",
+                          state$prefill_s, elapsed() - state$pre_start - state$prefill_s,
+                          grammar[2] - compile_before)
+                state$gen_start <- elapsed()
                 state$phase <- "start"
                 # fall through
             }
@@ -737,9 +945,42 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
             }
 
             if (state$phase == "text") {
-                chunk <- llama_gen_next(st)
+                chunk <- NULL
+                if (is.na(state$stop) && state$n < req_max) {
+                    step <- state$n + 1L
+                    if (elapsed() - state$gen_start >= limits$timeout) {
+                        state$guard <- "timeout"
+                    } else if (!is.null(state$trace) && (step <= 5L || step %% 50L == 0L)) {
+                        chunk <- .trace_step(state$trace, model, ctx, st, step)
+                    } else {
+                        chunk <- llama_gen_next(st)
+                    }
+                }
                 if (!is.null(chunk)) {
                     state$n <- state$n + 1L
+                    state$recent <- c(state$recent, .Call("r_llama_last_token", st))
+                    if (length(state$recent) > limits$window) state$recent <- state$recent[-1L]
+                    if (state$n %% 50L == 0L) {
+                        seconds <- elapsed() - state$gen_start
+                        ratio <- .anthropic_repeat4(state$recent)
+                        state$streak <- .anthropic_repeat_streak(
+                            state$streak, ratio, length(state$recent), limits)
+                        log_event(paste0("PROGRESS output_tokens=%d generation_s=%.3f ",
+                                         "tokens_per_s=%.2f repeat4=%.3f window=%d streak=%d"),
+                                  state$n, seconds, state$n / max(seconds, 0.001),
+                                  ratio, length(state$recent), state$streak)
+                        if (limits$checks > 0L && state$streak >= limits$checks) {
+                            state$guard <- "repetition"
+                        }
+                    }
+                }
+                if (!is.null(chunk) && is.null(state$guard)) {
+                    if (length(stops)) {
+                        part <- .anthropic_stop_chunk(paste0(state$pending, chunk), stops)
+                        state$pending <- part$pending
+                        state$stop <- part$stop
+                        chunk <- part$text
+                    }
                     state$text <- c(state$text, chunk)
 
                     # Blocking requests - and streaming GENERIC requests, whose raw
@@ -806,24 +1047,28 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                         delta = list(type = "text_delta", text = out_delta)))
                     return(list(chunk = delta, state = s, done = FALSE))
                 }
-                state$text <- c(state$text, llama_gen_end(st))
+                tail_text <- llama_gen_end(st)
+                if (is.na(state$stop)) state$text <- c(state$text, state$pending, tail_text)
+                state$gen_end <- elapsed()
                 state$phase <- "finalize"
                 # fall through to finalize on next pump
             }
 
             if (state$phase == "finalize") {
-                state$phase <- "done"
+                reason <- if (!is.null(state$guard)) state$guard else
+                          if (!is.na(state$stop)) "stop_sequence" else
+                          if (state$n >= req_max) "max_tokens" else "eos"
                 raw    <- paste0(state$text, collapse = "")
                 # Blocking: emit the whole Anthropic message as one JSON chunk.
                 # dr_stream was opened with content_type "application/json", so the
                 # client sees an ordinary (chunked) JSON response, not SSE.
                 if (!stream) {
-                    release_ctx()
                     body_json <- as.character(jsonlite::toJSON(
                         build_message_body(raw, state$n), auto_unbox = TRUE))
+                    finish(reason)
                     return(list(chunk = body_json, state = s, done = TRUE))
                 }
-                parsed <- llama_chat_parse(raw, format = built$format, parser = built$parser)
+                parsed <- parse_final(raw)
                 hit_limit <- state$n >= req_max
                 frames <- character(0)
                 # Deferred (GENERIC) text wasn't streamed live - emit the parsed
@@ -831,7 +1076,7 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                 # path that unwraps {"response": "..."} into clean text.
                 txt <- if (isTRUE(strip_thinking)) .strip_thinking(parsed$content %||% "")
                        else parsed$content %||% ""
-                if (defer_stream && !isTRUE(state$block_open) && nzchar(txt)) {
+                if ((defer_stream || !is.null(state$guard)) && !isTRUE(state$block_open) && nzchar(txt)) {
                     state$block_open <- TRUE
                     frames <- c(frames,
                         sse("content_block_start", list(
@@ -903,32 +1148,26 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                 frames <- c(frames,
                     sse("message_delta", list(
                         type = "message_delta",
-                        delta = list(stop_reason = .anthropic_stop_reason(parsed, hit_limit),
-                                     stop_sequence = NA),
+                        delta = list(stop_reason = if (!is.na(state$stop)) "stop_sequence" else .anthropic_stop_reason(parsed, hit_limit),
+                                     stop_sequence = state$stop),
                         usage = list(output_tokens = state$n))),
                     sse("message_stop", list(type = "message_stop")))
-                release_ctx()
+                finish(reason)
                 return(list(chunk = paste0(frames, collapse = ""), state = s, done = TRUE))
             }
 
-            release_ctx()
+            finish("error")
             list(chunk = "", state = s, done = TRUE)
           }, error = function(e) {
-            # Generation failed mid-stream: emit an error so the client sees a
-            # clean failure instead of a truncated stream, then end. Release the
-            # ctx if we held it; a failure before acquire leaves the FIFO via
-            # drop_ticket so waiters behind us aren't wedged.
-            if (isTRUE(state$acquired)) {
-                tryCatch(llama_gen_end(st), error = function(.) NULL)
-                release_ctx()
-            } else drop_ticket()
+            if (!is.null(st)) tryCatch(llama_gen_end(st), error = function(.) NULL)
+            finish("error")
             if (stream) {
                 err <- sse("error", list(type = "error", error = list(
-                    type = "api_error", message = conditionMessage(e))))
+                    type = "api_error", message = "Generation failed.")))
                 return(list(chunk = err, state = s, done = TRUE))
             }
             body_json <- as.character(jsonlite::toJSON(list(type = "error",
-                error = list(type = "api_error", message = conditionMessage(e))),
+                error = list(type = "api_error", message = "Generation failed.")),
                 auto_unbox = TRUE))
             list(chunk = body_json, state = s, done = TRUE)
           })
@@ -941,7 +1180,15 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
         # chunk, so the content type differs. The queue/ctx are released inside
         # next_chunk's terminal/cancel paths, never here.
         ct <- if (stream) "text/event-stream" else "application/json"
-        drogonR::dr_stream(next_chunk, state = state, content_type = ct)
+        tryCatch(drogonR::dr_stream(next_chunk, state = state, content_type = ct),
+                 error = function(e) { finish("error"); stop(e) })
+    }
+    # drogonR otherwise includes geterrmessage() in its default HTTP 500 body.
+    app <- drogonR::dr_post(app, "/v1/messages", function(req) {
+        tryCatch(handle_messages(req), error = function(e) {
+            drogonR::dr_json(list(type = "error", error = list(
+                type = "api_error", message = "Request processing failed.")), status = 500L)
+        })
     })
 
     message(sprintf("llamaR Anthropic server: http://%s:%d  (model '%s')\n  Point Claude Code at it: ANTHROPIC_BASE_URL=http://%s:%d ANTHROPIC_API_KEY=sk-local claude",
