@@ -25,10 +25,14 @@ set -u
 # Positional: [model] [port], then an optional `--` and forwarded claude args.
 MODEL="/mnt/Data2/DS_projects/llm_models/Qwen3.5-9B-UD-Q6_K_XL.gguf"
 PORT="11435"
-# Claude Code's context grows fast: a couple of file reads can push the history
-# past 50k tokens. A 32k window then can't fit the prompt and the request fails.
-# Default to a large window; override with N_CTX=... if VRAM is tight.
-N_CTX="${N_CTX:-65536}"
+# Use a 32k context by default. The server checks VRAM before loading weights.
+N_CTX="${N_CTX:-32768}"
+# GPU layers include the output layer. -1 offloads all available layers.
+N_GPU_LAYERS="${N_GPU_LAYERS:--1}"
+if [[ ! "$N_GPU_LAYERS" =~ ^(-1|[0-9]+)$ ]]; then
+  echo "!! N_GPU_LAYERS must be -1 or a non-negative integer" >&2
+  exit 1
+fi
 # Multi-GPU split strategy passed to llama_serve_anthropic(). Default "layer"
 # splits the model across all GPUs; on a multi-GPU host the Vulkan backend can
 # hang doing cross-device copies. Set SPLIT_MODE=none to pin the model to a
@@ -98,7 +102,7 @@ LOG="$(mktemp -- "$LOG_DIR/anthropic_${PORT}.XXXXXXXX.log")" || exit 1
 
 echo ">> starting llamaR Anthropic server"
 echo "   model: $(basename "$MODEL")"
-echo "   port:  $PORT   n_ctx: $N_CTX   split_mode: $SPLIT_MODE   log: $LOG"
+echo "   port:  $PORT   n_ctx: $N_CTX   n_gpu_layers: $N_GPU_LAYERS   split_mode: $SPLIT_MODE   log: $LOG"
 # Run the server in its own process group (setsid) so we can signal the whole
 # group on cleanup. Rscript forks an inner `exec/R` that actually listens; killing
 # only the Rscript wrapper would orphan it, so we target the group instead.
@@ -111,7 +115,9 @@ if [ -n "$VISION_MODEL" ] && [ -n "$MMPROJ" ]; then
     echo "   vision: SKIPPED (model or mmproj file missing)" >&2
   fi
 fi
-setsid Rscript -e "llamaR::llama_serve_anthropic('$MODEL', port=${PORT}L, n_ctx=${N_CTX}L, split_mode='$SPLIT_MODE'${VISION_ARG})" >"$LOG" 2>&1 &
+setsid Rscript -e "invisible(loadNamespace('llamaR'))
+if (!is.loaded('r_llama_vram_plan', PACKAGE='llamaR')) stop('Reinstall llamaR with VRAM preflight before starting the server.')
+llamaR::llama_serve_anthropic('$MODEL', port=${PORT}L, n_ctx=${N_CTX}L, n_gpu_layers=${N_GPU_LAYERS}L, split_mode='$SPLIT_MODE'${VISION_ARG})" >"$LOG" 2>&1 &
 SRV_PID=$!
 
 cleanup() {

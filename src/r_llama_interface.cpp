@@ -21,6 +21,7 @@
 #include "r_grammar_timing.h"
 
 #include "llama.h"
+#include "llama-cpp.h"
 #include "llama-ext.h"  // [llamaR] llama_get_memory_breakdown (master moved it here)
 // [llamaR] llama_context::get_cparams(), to report the flash-attention type a
 // context actually resolved to. There is no public getter for it in llama.h.
@@ -314,6 +315,51 @@ static void llamar_model_params_from_sexp(struct llama_model_params & mparams,
         devs.push_back(nullptr);  // NULL-terminated
         mparams.devices = devs.data();
     }
+}
+
+// Plan the server graph with dummy buffers. Rows follow llama_backend_devices().
+extern "C" SEXP r_llama_vram_plan(SEXP path, SEXP layers, SEXP split, SEXP n_ctx, SEXP ubatch) {
+    LLAMAR_ENTRYPOINT_BEGIN
+    ensure_backend_init();
+    const int n = (int) ggml_backend_dev_count();
+    SEXP out = PROTECT(Rf_allocMatrix(REALSXP, n, 4));
+    double * values = REAL(out);
+    for (int i = 0; i < 4*n; ++i) values[i] = 0;
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = INTEGER(layers)[0];
+    mp.split_mode = (enum llama_split_mode) INTEGER(split)[0];
+    mp.no_alloc = true;
+    mp.use_mmap = false;
+    llama_model_ptr model(llama_model_load_from_file(CHAR(STRING_ELT(path, 0)), mp));
+    if (!model) llamar_error("VRAM check: failed to read model metadata");
+    auto cp = llama_context_default_params();
+    cp.n_ctx = INTEGER(n_ctx)[0];
+    cp.n_batch = 2048;
+    cp.n_ubatch = INTEGER(ubatch)[0];
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    cp.kv_unified = false;
+    cp.swa_full = false;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    if (!ctx) llamar_error("VRAM check: failed to plan the context");
+    for (const auto & [buft, bytes] : llama_get_memory_breakdown(ctx.get())) {
+        if (ggml_backend_buft_is_host(buft) || !bytes.total()) continue;
+        auto dev = ggml_backend_buft_get_device(buft);
+        int i = 0;
+        while (i < n && ggml_backend_dev_get(i) != dev) ++i;
+        if (i == n) llamar_error("VRAM check: cannot identify device for %s", ggml_backend_buft_name(buft));
+        values[i]       += bytes.model;
+        values[i + n]   += bytes.context;
+        values[i + 2*n] += bytes.compute;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (values[i] + values[i+n] + values[i+2*n] == 0) continue;
+        size_t available = 0, total = 0;
+        ggml_backend_dev_memory(ggml_backend_dev_get(i), &available, &total);
+        values[i + 3*n] = (double) available;
+    }
+    UNPROTECT(1);
+    return out;
+    LLAMAR_ENTRYPOINT_END
 }
 
 extern "C" SEXP r_llama_load_model(SEXP r_path, SEXP r_n_gpu_layers, SEXP r_devices,
@@ -3759,6 +3805,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"r_llama_time_us",               (DL_FUNC) &r_llama_time_us,               0},
     {"r_llama_numa_init",             (DL_FUNC) &r_llama_numa_init,             1},
     {"r_llama_backend_devices",       (DL_FUNC) &r_llama_backend_devices,       0},
+    {"r_llama_vram_plan",             (DL_FUNC) &r_llama_vram_plan,             5},
     {"r_llama_load_model",            (DL_FUNC) &r_llama_load_model,            6},
     {"r_llama_load_model_from_splits",(DL_FUNC) &r_llama_load_model_from_splits,6},
     {"r_llama_split_path",            (DL_FUNC) &r_llama_split_path,            3},
