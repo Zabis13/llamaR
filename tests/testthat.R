@@ -8,6 +8,10 @@ library(llamaR)
 # never sourced. (Light test files guard their own model-dependent blocks with
 # skip_if_no_model(); the heavy files hold the parts that *require* a model.)
 heavy <- c(
+  "backend-logits",
+  "basic",
+  "chat",
+  "split-tensor",
   "chat-build-roundtrip",   # llama_chat_build/parse build->generate->parse
   "serve-anthropic-e2e",    # llama_serve_anthropic spawned + driven over HTTP
   "serve-openai-e2e",       # llama_serve_openai SSE streaming, raw + via ellmer

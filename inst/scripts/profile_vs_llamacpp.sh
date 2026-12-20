@@ -4,7 +4,7 @@
 # Run as:  bash profile_vs_llamacpp.sh
 set -u
 
-MODEL="/mnt/Data2/DS_projects/llm_models/Ministral-3-3B-Instruct-2512-Q8_0.gguf"
+MODEL="/mnt/Data3/DS_Data/llm_models/Ministral-3-3B-Instruct-2512-Q8_0.gguf"
 LLAMA_BENCH="/mnt/Data2/DS_projects/llama-b9245/llama-bench"
 N_GEN=30
 N_RUNS=2

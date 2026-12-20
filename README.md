@@ -19,7 +19,7 @@ The package supports GPU acceleration via Vulkan, and automatically falls back t
 - Context and per-sequence state snapshots (`llama_state_get_data`, `llama_state_seq_get_data`) — checkpoint a conversation, or cache a shared prefix and restore it instead of recomputing it
 - Hugging Face integration: download and cache models (`llama_hf_download`, `llama_load_model_hf`, etc.)
 - Encoder-decoder model support (T5, BART) via `llama_encode`
-- Explicit backend/device selection and multi-GPU split (`llama_load_model(devices = ...)`)
+- Device selection, layer splitting and tensor parallelism across GPUs (`llama_load_model`)
 - NUMA optimization (`llama_numa_init`)
 
 ## GPU and CPU Support
@@ -43,16 +43,43 @@ in `libggml.a` will simply remain unused, and inference runs on CPU only.
 
 ## Performance
 
-Measured on AMD Ryzen 5 5600 + AMD RX 9070, model Ministral-3-3B-Instruct-2512-Q8_0, 50 tokens, avg of 3 runs:
+Measured on an AMD Ryzen 5 5600 and an AMD RX 9070 with a limit of 50 generated
+tokens per run. Speeds are averages over three runs.
 
-| Backend | Speed (tokens/sec) | Speedup |
-|---|---:|---:|
-| CPU (8 threads) | 8.5 | 1.0x |
-| GPU (Vulkan) | 108.0 | 12.7x |
+| Model | CPU (8 threads, tokens/s) | GPU (Vulkan, tokens/s) | Speedup |
+|---|---:|---:|---:|
+| Ministral-3-3B-Instruct-2512-Q8_0 | 8.5 | 108.0 | 12.7x |
+| Llama-3-8B-Instruct-Q8_0 | 3.5 | 74.1 | 21.11x |
+| Qwen3.5-9B-UD-Q6_K_XL | 3.1 | 51.8 | 16.85x |
+
+### GPU decode throughput compared with llama.cpp
+
+On the AMD Radeon RX 9070 (Vulkan), llamaR decoded Qwen3-14B-Q8_0 at
+**37.86 tokens/s**, 0.79% below the llama.cpp mean in this benchmark.
+
+| Engine | ggml version | Mean ± SD (tokens/s) |
+|---|---|---:|
+| llama.cpp 1.2.0-dev (`llama-bench`) | 1.3.0 | 38.16 ± 1.08 |
+| llamaR 0.2.7 | 0.27.0 | 37.86 ± 0.88 |
+
+After warm-up, each engine ran two 30-token decode tests (`tg30`) with all
+layers on the GPU, flash attention enabled and six CPU threads. The timings
+exclude prompt processing and sampling. To repeat the comparison, set `BENCH`
+in `inst/scripts/benchmark_vs_llamacpp.R` to your local `llama-bench` executable.
+
+```bash
+Rscript inst/scripts/benchmark_vs_llamacpp.R /path/to/Qwen3-14B-Q8_0.gguf
+```
 
 ### Multi-GPU: single-GPU vs split vs data-parallel
 
-`llama_load_model()` exposes llama.cpp's split strategies via `split_mode` (`"none"`, `"layer"`, `"row"`) and `devices`. Measured on two 4-GPU hosts (Vulkan), Qwen2.5-1.5B-Instruct Q4_K_M, decode throughput, median of 3 runs of 128 tokens:
+These Vulkan benchmarks compare single-GPU inference, splitting a model across GPUs
+and running independent replicas. On Vulkan, `split_mode = "row"` falls back to
+layer splitting. The tables show the requested mode. They predate the
+[`"tensor"` mode](#backend-and-device-selection) introduced in llamaR 0.2.7.
+
+The first table reports median decode throughput over three runs of 128 tokens
+with Qwen2.5-1.5B-Instruct Q4_K_M on two 4-GPU hosts.
 
 - **P100** — 4× Tesla P100-SXM2-16GB
 - **V100** — 4× Tesla V100-32GB, 2× Xeon E5-2698 v4, 256 GB RAM
@@ -61,10 +88,10 @@ Measured on AMD Ryzen 5 5600 + AMD RX 9070, model Ministral-3-3B-Instruct-2512-Q
 |---|---|---|---:|---:|---|
 | Baseline | 1 | `none` | **419.7** | **516.9** | model fits in one card — fastest |
 | Pipeline (PP) | 2 | `layer` | 150.4 | 221.5 | layers spread across 2 GPUs |
-| Tensor (TP) | 2 | `row` | 150.4 | 223.2 | rows split, all-reduce per layer |
+| Layer split | 2 | `row` | 150.4 | 223.2 | Vulkan fallback |
 | Pipeline (PP) | 4 | `layer` | 133.3 | 176.3 | more hops → slower |
-| Tensor (TP) | 4 | `row` | 130.0 | 176.6 | more hops → slower |
-| **TP=2 × DP=2** | 4 | `row` + 2 replicas | **306** | **446** | two `row`-split replicas on {0,1} and {2,3}, run concurrently |
+| Layer split | 4 | `row` | 130.0 | 176.6 | Vulkan fallback |
+| **2 GPUs per replica** | 4 | `row` + 2 replicas | **306** | **446** | two concurrent replicas on {0,1} and {2,3} |
 | **DP=4** | 4 | 4 replicas | **975** | **1300** | four single-GPU replicas, run concurrently |
 
 Same model on an **8× Tesla V100-32GB** host (2× Xeon E5-2698 v4, 256 GB RAM), showing the pattern holds as GPU count doubles:
@@ -73,17 +100,20 @@ Same model on an **8× Tesla V100-32GB** host (2× Xeon E5-2698 v4, 256 GB RAM),
 |---|---|---|---:|---|
 | Baseline | 1 | `none` | **684.9** | model fits in one card — fastest |
 | Pipeline (PP) | 2 | `layer` | 229.7 | layers spread across 2 GPUs |
-| Tensor (TP) | 2 | `row` | 231.3 | rows split, all-reduce per layer |
+| Layer split | 2 | `row` | 231.3 | Vulkan fallback |
 | Pipeline (PP) | 4 | `layer` | 187.5 | more hops → slower |
-| Tensor (TP) | 4 | `row` | 191.0 | more hops → slower |
+| Layer split | 4 | `row` | 191.0 | Vulkan fallback |
 | Pipeline (PP) | 8 | `layer` | 142.8 | 8-way split — slowest single-context |
-| Tensor (TP) | 8 | `row` | 137.1 | per-layer all-reduce across 8 cards |
-| **TP=2 × DP=4** | 8 | `row` + 4 replicas | **897** | four `row`-split replicas, run concurrently |
+| Layer split | 8 | `row` | 137.1 | Vulkan fallback |
+| **2 GPUs per replica** | 8 | `row` + 4 replicas | **897** | four concurrent replicas |
 | **DP=8** | 8 | 8 replicas | **2290** | eight single-GPU replicas, run concurrently |
 
 Data parallelism (DP) means running **independent processes**, each with its own model/context on its own GPU(s); throughput is the sum of the concurrent replicas' t/s. Reproduce with `inst/examples/bench_pp_tp_dp.sh <model.gguf>`.
 
-**Rule of thumb:** if the model **fits in one GPU**, use single-GPU replicas (DP) for throughput — DP=4 here is ~2.3× a single card and far ahead of any split. Reach for `split_mode = "layer"`/`"row"` only when the model is **too large for one card** (e.g. a 30B+ model on 16 GB GPUs): a split is then the only way to load it. `"layer"` minimizes cross-device copies (one activation handoff per pass); `"row"` maximizes per-token parallelism but pays a per-layer all-reduce over the ~1 GB/s host-staging link.
+If the model fits on one GPU, independent single-GPU replicas gave the highest
+aggregate throughput in these runs. For larger models, start with the default
+`split_mode = "layer"`. On Vulkan, transfers between GPUs go through host
+memory, so benchmark `"tensor"` on your hardware before choosing a split.
 
 ## Installation
 
@@ -237,10 +267,15 @@ Claude Code in one step:
 ```bash
 SCRIPT=$(Rscript -e "cat(system.file('examples/claude_code_launcher.sh', package='llamaR'))")
 
-VISION_MODEL= MMPROJ= \
+N_CTX=32768 N_GPU_LAYERS=-1 \
   bash "$SCRIPT" \
   /home/user/llm_models/Qwen3.5-9B-UD-Q6_K_XL.gguf 11435
 ```
+
+The example shows the launcher defaults. `N_GPU_LAYERS=-1` requests all layers
+on the GPU. Before loading weights, the server checks available VRAM and
+reports any shortfall. If memory is tight, reduce the context size (e.g.
+`N_CTX=16384`) or offload fewer layers (e.g. `N_GPU_LAYERS=20`).
 
 > **Multi-GPU note:** on a host with several GPUs the model is split across all
 > of them by default (`split_mode = "layer"`), which can hang on the Vulkan
@@ -482,10 +517,11 @@ claude
 ```
 
 `ANTHROPIC_API_KEY` only needs to be non-empty (the server does not check it).
-Tool calling works: tools sent by Claude Code are passed through the chat
-template, generation is grammar-constrained, and the model's output is parsed
-back into `tool_use` blocks. A curl smoke-test (non-stream, tool, and SSE) lives
-at `inst/examples/serve_anthropic_test.sh`:
+The server validates tool grammars before streaming and returns HTTP 400
+if validation fails. It parses model output into `tool_use` blocks and
+stops generation if the model gets stuck in a loop.
+
+Run the curl smoke test for blocking responses, tool use and streaming.
 
 ```bash
 bash inst/examples/serve_anthropic_test.sh model.gguf 11435
@@ -510,9 +546,8 @@ llama_serve_anthropic(
 
 Both models stay loaded; image requests use the vision model for the caption,
 everything else stays on the text model. Without `vision_model_path` the server
-is text-only and image blocks are dropped (unchanged behaviour). The launcher
-`inst/examples/claude_code_launcher.sh` enables this by default via the
-`VISION_MODEL` / `MMPROJ` environment variables, and
+is text-only and image blocks are dropped. The launcher enables vision when
+both files exist. Set `VISION_MODEL` and `MMPROJ` to override the default paths.
 `inst/examples/serve_anthropic_vision.R` shows the raw request format plus a
 `--selftest` that sends a base64 image over curl (no Claude Code needed).
 
@@ -602,9 +637,19 @@ model <- llama_load_model("model.gguf", n_gpu_layers = -1, devices = "Vulkan0")
 # CPU-only (even if GPU is available)
 model <- llama_load_model("model.gguf", devices = "cpu")
 
-# Multi-GPU split
+# Split layers across two GPUs (default strategy)
 model <- llama_load_model("model.gguf", n_gpu_layers = -1,
                           devices = c("Vulkan0", "Vulkan1"))
+```
+
+For tensor parallelism, use `split_mode = "tensor"` with a supported model
+such as Llama. The selected GPUs share the weights and compute each layer
+together. This mode requires flash attention and an unquantized KV cache.
+
+```r
+model <- llama_load_model("llama.gguf", devices = c("Vulkan0", "Vulkan1"),
+                          split_mode = "tensor")
+ctx <- llama_new_context(model, n_ctx = 4096L, flash_attn = "auto")
 ```
 
 ### LoRA Adapters

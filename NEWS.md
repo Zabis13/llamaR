@@ -1,3 +1,14 @@
+# llamaR 0.2.7
+
+## New features
+
+* `llama_load_model()` and `llama_load_model_from_splits()` now support tensor parallelism across GPUs with `split_mode = "tensor"`.
+* `llama_serve_anthropic()` now checks available GPU memory before loading model weights.
+* The Claude Code launcher now accepts `N_GPU_LAYERS` and defaults to a context of 32,768 tokens.
+* The Anthropic server now stops generation on timeout or excessive repetition.
+
+---
+
 # llamaR 0.2.6
 
 * Context and per-sequence state snapshots (`llama_state_get_data`, `llama_state_seq_get_data`/`_set_data`, `llama_state_seq_save_file`/`_load_file`) — checkpoint a conversation, or cache a shared prefix instead of recomputing it.
