@@ -26,7 +26,7 @@ set -u
 MODEL="/mnt/Data2/DS_projects/llm_models/Qwen3.5-9B-UD-Q6_K_XL.gguf"
 PORT="11435"
 # Use a 32k context by default. The server checks VRAM before loading weights.
-N_CTX="${N_CTX:-32768}"
+N_CTX="${N_CTX:-70000}"
 # GPU layers include the output layer. -1 offloads all available layers.
 N_GPU_LAYERS="${N_GPU_LAYERS:--1}"
 if [[ ! "$N_GPU_LAYERS" =~ ^(-1|[0-9]+)$ ]]; then

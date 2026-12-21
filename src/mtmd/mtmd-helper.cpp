@@ -17,7 +17,7 @@
 #include <cstring>
 #include <vector>
 
-#include <R_ext/Print.h>   // REprintf — keep logging off stderr (CRAN-safe)
+#include <r_ggml_log.h>
 
 //#define MTMD_AUDIO_DEBUG
 
@@ -56,10 +56,8 @@ struct mtmd_helper_logger {
     ggml_log_callback default_callback = [](ggml_log_level level, const char * text, void * user_data) {
         (void) level;
         (void) user_data;
-        // R-safe: go through REprintf instead of stderr. This TU is excluded
-        // from the force-included r_llama_compat.h (it also compiles miniaudio,
-        // whose own stdio must stay untouched), so we redirect explicitly.
-        REprintf("%s", text);
+        // This TU also embeds miniaudio and cannot use the stdio macros.
+        r_ggml_fprintf(nullptr, "%s", text);
     };
 
     ggml_log_callback log_callback = default_callback;

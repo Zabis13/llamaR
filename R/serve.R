@@ -483,6 +483,7 @@ llama_serve_openai <- function(model_path, port = 11434L,
     # pumping the loop, so the server stays up until interrupted (then stop
     # cleanly — otherwise Drogon's destructor aborts at process exit).
     on.exit(drogonR::dr_stop(), add = TRUE)
+    on.exit(base::.Call(r_llama_log_drain), add = TRUE)
     tryCatch(
         while (drogonR::dr_running()) {
             later::run_now(timeoutSecs = 1, all = TRUE)

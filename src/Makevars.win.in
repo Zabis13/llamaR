@@ -86,7 +86,7 @@ MTMD_CPP = $(wildcard mtmd/*.cpp mtmd/models/*.cpp)
 OBJECTS = $(SOURCES_CPP:.cpp=.o) $(CHAT_CPP:.cpp=.o) $(JINJA_CPP:.cpp=.o) $(MODELS_CPP:.cpp=.o) $(MTMD_CPP:.cpp=.o)
 
 # Force include R compatibility header for files using stderr/stdout
-# This redirects fprintf(stderr,...) to REprintf(...) for CRAN compliance
+# Redirect console output through ggmlR's thread-aware log sink.
 llama-grammar.o: PKG_CPPFLAGS += -include r_llama_compat.h
 llama-impl.o: PKG_CPPFLAGS += -include r_llama_compat.h
 llama-quant.o: PKG_CPPFLAGS += -include r_llama_compat.h
@@ -96,7 +96,7 @@ json-schema-to-grammar.o: PKG_CPPFLAGS += -include r_llama_compat.h
 log.o: PKG_CPPFLAGS += -include r_llama_compat.h
 
 # jinja objects leak stderr/stdout/__printf_chk symbols (R CMD check flags these
-# as non-portable); force-include the redirect header so they go through REprintf.
+# as non-portable). Force-include the shared console redirect.
 $(JINJA_CPP:.cpp=.o): PKG_CPPFLAGS += -include r_llama_compat.h
 
 # mtmd objects need -Imtmd so cross-includes like debug/mtmd-debug.h -> "mtmd.h"
@@ -111,7 +111,7 @@ $(MTMD_CPP:.cpp=.o): PKG_CPPFLAGS += -Imtmd -Ivendor
 # Force the stderr/stdout redirect on the mtmd C++ objects (clip/mtmd leak those
 # symbols). mtmd-helper.o is deliberately excluded: it compiles miniaudio inline
 # via MINIAUDIO_IMPLEMENTATION, and overriding exit/fprintf/stderr there could
-# break that vendored C code — it calls REprintf explicitly instead.
+# break that vendored C code. The helper calls the sink explicitly.
 MTMD_COMPAT_OBJ = $(filter-out mtmd/mtmd-helper.o, $(MTMD_CPP:.cpp=.o))
 $(MTMD_COMPAT_OBJ): PKG_CPPFLAGS += -include r_llama_compat.h
 

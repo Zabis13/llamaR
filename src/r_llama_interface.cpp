@@ -1,4 +1,10 @@
 #include <vector>
+#include <atomic>
+#include <thread>
+#include <r_ggml_log.h>
+#if GGMLR_LOG_ABI != 1
+#error "llamaR requires ggmlR log API v1"
+#endif
 #include <string>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +29,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "llama-ext.h"  // [llamaR] llama_get_memory_breakdown (master moved it here)
+#include "log.h"
 // [llamaR] llama_context::get_cparams(), to report the flash-attention type a
 // context actually resolved to. There is no public getter for it in llama.h.
 #include "llama-context.h"
@@ -33,15 +40,61 @@
 // Logging control
 // ============================================================
 
-static int log_verbosity = 1;  // 0 = silent, 1 = errors only, 2 = normal, 3 = verbose
+static std::atomic<int> log_verbosity{1};
 
 static void llama_log_callback(ggml_log_level level, const char * text, void * user_data) {
     (void) user_data;
-    if (log_verbosity == 0) return;
-    if (log_verbosity == 1 && level != GGML_LOG_LEVEL_ERROR) return;
-    if (log_verbosity == 2 && level == GGML_LOG_LEVEL_DEBUG) return;
-    // verbosity 3 = show everything
-    Rprintf("%s", text);
+    const int verbosity = log_verbosity.load();
+    if (!text || verbosity == 0) return;
+    if (verbosity == 1 && level != GGML_LOG_LEVEL_ERROR) return;
+    if (verbosity == 2 && level == GGML_LOG_LEVEL_DEBUG) return;
+    r_ggml_printf("%s", text);
+}
+
+void llamaR_mtmd_disconnect_log();
+static SEXP s_abort_callback = nullptr;
+static thread_local bool r_main_thread = false;
+
+static SEXP r_llama_log_connect() {
+    auto get_api = reinterpret_cast<ggmlR_get_log_api_fn>(
+        R_GetCCallable("ggmlR", "ggmlR_get_log_api_v1"));
+    const ggmlR_log_api *api = get_api();
+    if (!api || api->version != GGMLR_LOG_ABI || api->size != sizeof(*api) ||
+        !api->print || !api->flush) {
+        Rf_error("Incompatible ggmlR log API. Reinstall ggmlR, then rebuild llamaR.");
+    }
+    r_ggml_bind_log(api);
+    r_main_thread = true;
+    s_abort_callback = R_NilValue;
+    return R_NilValue;
+}
+
+static SEXP r_llama_log_disconnect() {
+    llama_log_set(nullptr, nullptr);
+    llamaR_mtmd_disconnect_log();
+    if (s_abort_callback && s_abort_callback != R_NilValue)
+        R_ReleaseObject(s_abort_callback);
+    s_abort_callback = R_NilValue;
+    r_main_thread = false;
+    r_ggml_flush_log();
+    r_ggml_bind_log(nullptr);
+    return R_NilValue;
+}
+
+static SEXP r_llama_log_drain() {
+    r_ggml_flush_log();
+    return R_NilValue;
+}
+
+static SEXP r_llama_log_probe() {
+    LLAMAR_ENTRYPOINT_BEGIN
+    std::thread worker([] {
+        llama_log_callback(GGML_LOG_LEVEL_ERROR, "llamaR worker\n", nullptr);
+        LOG_ERR("common worker\n");
+    });
+    worker.join();
+    return R_NilValue;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // ============================================================
@@ -203,7 +256,7 @@ extern "C" SEXP r_llama_set_verbosity(SEXP r_level) {
 }
 
 extern "C" SEXP r_llama_get_verbosity(void) {
-    return Rf_ScalarInteger(log_verbosity);
+    return Rf_ScalarInteger(log_verbosity.load());
 }
 
 // ============================================================
@@ -2759,11 +2812,11 @@ extern "C" SEXP r_llama_set_warmup(SEXP r_ctx, SEXP r_warmup) {
     return R_NilValue;
 }
 
-// Global abort callback state (one slot — sufficient for single-context use)
-static SEXP s_abort_callback = R_NilValue;
-
 static bool r_abort_callback(void * data) {
     (void) data;
+    // This is the CPU's cooperative cancellation callback, not GGML_ABORT.
+    // A foreign caller can request a normal stop but cannot evaluate R.
+    if (!r_main_thread) return true;
     if (s_abort_callback == R_NilValue) return false;
     SEXP call   = PROTECT(Rf_lang1(s_abort_callback));
     int  error  = 0;
@@ -3791,6 +3844,10 @@ extern "C" SEXP r_mtmd_bitmap_from_file(SEXP, SEXP);
 extern "C" SEXP r_mtmd_eval(SEXP, SEXP, SEXP, SEXP, SEXP);
 
 static const R_CallMethodDef CallEntries[] = {
+    {"r_llama_log_connect",           (DL_FUNC) &r_llama_log_connect,           0},
+    {"r_llama_log_disconnect",        (DL_FUNC) &r_llama_log_disconnect,        0},
+    {"r_llama_log_drain",             (DL_FUNC) &r_llama_log_drain,             0},
+    {"r_llama_log_probe",             (DL_FUNC) &r_llama_log_probe,             0},
     // Version & hardware
     {"r_llama_version",               (DL_FUNC) &r_llama_version,               0},
     {"r_llama_supports_gpu",          (DL_FUNC) &r_llama_supports_gpu,          0},

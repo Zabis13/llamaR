@@ -23,6 +23,8 @@
 // image should be injected (e.g. "<__media__>").
 
 #include <memory>
+#include <atomic>
+#include <r_ggml_log.h>
 #include <string>
 #include <vector>
 
@@ -58,14 +60,19 @@ static inline mtmd_bitmap * llamar_bitmap_arg_throw(SEXP x) {
 // Logging verbosity shared with r_llama_interface.cpp's scheme (0 silent ..
 // 3 verbose). We keep an independent copy here; mtmd routes through its own
 // log callback set in r_mtmd_init.
-static int mtmd_log_verbosity = 1;
+static std::atomic<int> mtmd_log_verbosity{1};
 
 static void r_mtmd_log_callback(ggml_log_level level, const char * text, void * user_data) {
     (void) user_data;
-    if (mtmd_log_verbosity == 0) return;
-    if (mtmd_log_verbosity == 1 && level != GGML_LOG_LEVEL_ERROR) return;
-    if (mtmd_log_verbosity == 2 && level == GGML_LOG_LEVEL_DEBUG) return;
-    Rprintf("%s", text);
+    const int verbosity = mtmd_log_verbosity.load();
+    if (!text || verbosity == 0) return;
+    if (verbosity == 1 && level != GGML_LOG_LEVEL_ERROR) return;
+    if (verbosity == 2 && level == GGML_LOG_LEVEL_DEBUG) return;
+    r_ggml_printf("%s", text);
+}
+
+void llamaR_mtmd_disconnect_log() {
+    mtmd_helper_log_set(nullptr, nullptr);
 }
 
 // ============================================================
@@ -100,7 +107,7 @@ extern "C" SEXP r_mtmd_init(SEXP r_model, SEXP r_mmproj_path,
     const int n_threads = Rf_asInteger(r_n_threads);
     const bool use_gpu  = (bool) Rf_asLogical(r_use_gpu);
 
-    mtmd_log_set(r_mtmd_log_callback, NULL);
+    mtmd_helper_log_set(r_mtmd_log_callback, NULL);
 
     mtmd_context_params params = mtmd_context_params_default();
     params.use_gpu       = use_gpu;

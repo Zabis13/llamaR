@@ -7,7 +7,7 @@
 
 #include <stdint.h>
 #include <R.h>
-#include <R_ext/Print.h>
+#include <r_ggml_log.h>
 
 // Pull in the C++ standard headers that call std::fflush / std::fprintf
 // internally (libc++'s <fstream> flushes via std::fflush in basic_filebuf::sync)
@@ -39,24 +39,18 @@ static FILE *const r_llama_dummy_stream_ = (FILE*)(void*)(intptr_t)1;
 #define stderr r_llama_dummy_stream_
 #define stdout r_llama_dummy_stream_
 
-// Wrapper for fprintf to stderr -> REprintf
+// Only the shared sink in ggmlR may print to the R console. Preserve
+// ordinary file output, including the optional common_log file.
 #define fprintf(stream, ...) \
-    ((stream == r_llama_dummy_stream_) ? (REprintf(__VA_ARGS__), 0) : fprintf(stream, __VA_ARGS__))
+    ((stream == r_llama_dummy_stream_) ? r_ggml_fprintf(NULL, __VA_ARGS__) : fprintf(stream, __VA_ARGS__))
 
-// Wrapper for fputs to stderr -> REprintf
 #define fputs(str, stream) \
-    ((stream == r_llama_dummy_stream_) ? (REprintf("%s", str), 0) : fputs(str, stream))
+    ((stream == r_llama_dummy_stream_) ? r_ggml_fputs(str, NULL) : fputs(str, stream))
 
-// Redirect printf -> Rprintf. R CMD check flags __printf_chk (from plain
-// printf) as non-portable; route it through the R console instead.
 #undef printf
-#define printf(...) Rprintf(__VA_ARGS__)
+#define printf(...) r_ggml_printf(__VA_ARGS__)
 
-// Wrapper for fflush: flushing our sentinel stream (stdout/stderr redirected to
-// (FILE*)1) would call libc fflush on a bogus pointer -> SIGSEGV. The R console
-// is flushed by REprintf/Rprintf already, so make it a no-op for the sentinel.
-// NB: this is required for code that flushes stdout/stderr from a background
-// thread (e.g. common_log's worker in log.cpp), where the crash is asynchronous.
+// Never pass the console sentinel to libc.
 #define fflush(stream) \
     ((stream == r_llama_dummy_stream_) ? 0 : fflush(stream))
 

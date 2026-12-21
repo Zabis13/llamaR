@@ -1261,6 +1261,7 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
     drogonR::dr_serve(app, port = as.integer(port))
 
     on.exit(drogonR::dr_stop(), add = TRUE)
+    on.exit(base::.Call(r_llama_log_drain), add = TRUE)
     tryCatch(
         while (drogonR::dr_running()) {
             later::run_now(timeoutSecs = 1, all = TRUE)
