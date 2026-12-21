@@ -110,8 +110,7 @@ test_that("llama_serve_anthropic streams the Anthropic SSE event sequence", {
 })
 
 test_that("invalid tool grammar returns 400 before SSE and the next request succeeds", {
-    path <- Sys.getenv("LLAMAR_MINISTRAL_MODEL",
-        "/mnt/Data3/DS_Data/llm_models/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf")
+    path <- Sys.getenv("LLAMAR_MINISTRAL_MODEL", MODEL_PATH)
     skip_if_not(file.exists(path))
     skip_if_not_installed("callr")
     skip_if_not_installed("drogonR")
@@ -153,6 +152,45 @@ test_that("invalid tool grammar returns 400 before SSE and the next request succ
     expect_true(any(grepl("FINISH .*output_tokens=.*timing_ok=TRUE", logs)))
 })
 
+test_that("the server counts the full rendered XML history and keeps it private", {
+    skip_if_not_installed("drogonR")
+    skip_if_not_installed("testthat", "3.2.0")
+    handler <- NULL
+    local_mocked_bindings(
+        dr_post = function(app, path, callback) { handler <<- callback; app },
+        dr_body = function(req, as) req, dr_serve = function(...) NULL,
+        dr_stop = function() NULL, dr_running = function() FALSE, .package = "drogonR")
+    # Use a deterministic byte tokenizer. Only prompt preparation runs.
+    local_mocked_bindings(
+        llama_load_model = function(...) NULL, llama_new_context = function(...) NULL,
+        llama_n_ctx = function(...) 4096L, llama_n_batch = function(...) 512L,
+        llama_chat_build = function(model, messages, tools, tool_choice, enable_thinking)
+            build_history_template(22L, messages, tools, enable_thinking),
+        llama_sampler_chain_from_params = function(...) NULL,
+        llama_sampler_free = function(...) NULL,
+        llama_tokenize = function(ctx, text, parse_special) {
+            expect_true(parse_special)
+            as.integer(charToRaw(enc2utf8(text)))
+        }, .package = "llamaR")
+    suppressMessages(llama_serve_anthropic(tempdir(), n_ctx = 4096L, n_gpu_layers = 0L))
+    inputs <- tool_history_inputs()[c("Write", "Read")]
+    body <- tool_history_body(inputs)
+    body$tools <- lapply(names(inputs), function(name) list(
+        name = name, input_schema = list(type = "object",
+            properties = lapply(inputs[[name]], function(x)
+                list(type = if (is.integer(x)) "integer" else "string")))))
+    built <- build_history_template(22L, tool_history(inputs),
+                                    llamaR:::.anthropic_tools_to_openai(body$tools))
+    expect_match(built$prompt, "mark_body", fixed = TRUE)
+    n <- nchar(enc2utf8(built$prompt), type = "bytes")
+    logs <- capture.output({
+        req <- handler(jsonlite::toJSON(body, auto_unbox = TRUE))
+        invisible(req$next_chunk(req$state, TRUE))
+    }, type = "message")
+    expect_true(any(grepl(sprintf("ENQUEUE .*input_tokens=%d ", n), logs)))
+    expect_false(any(grepl("mark_body|mark_read", logs)))
+})
+
 # Drive the real stream callback without opening a socket.
 test_that("cancelled prefill and waiters release the queue; logs contain metrics only", {
     skip_if_no_model()
@@ -163,7 +201,7 @@ test_that("cancelled prefill and waiters release the queue; logs contain metrics
         dr_post = function(app, path, callback) { handler <<- callback; app },
         dr_body = function(req, as) req, dr_serve = function(...) NULL,
         dr_stop = function() NULL, dr_running = function() FALSE, .package = "drogonR")
-    llama_serve_anthropic(MODEL_PATH, n_ctx = 4096L, n_gpu_layers = 0L)
+    suppressMessages(llama_serve_anthropic(MODEL_PATH, n_ctx = 4096L, n_gpu_layers = 0L))
     submit <- function(text, limit = 50L, stream = FALSE) {
         req <- jsonlite::toJSON(list(messages = list(list(role = "user", content = text)),
             max_tokens = limit, stream = stream), auto_unbox = TRUE)

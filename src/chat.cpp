@@ -349,7 +349,8 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                         throw std::invalid_argument("Missing tool call name: " + tool_call.dump());
                     }
                     tc.name = fc.at("name");
-                    tc.arguments = fc.at("arguments");
+                    const auto & args = fc.at("arguments");
+                    tc.arguments = args.is_string() ? args.get<std::string>() : args.dump();
                     if (tool_call.contains("id")) {
                         tc.id = tool_call.at("id");
                     }
@@ -1850,7 +1851,10 @@ static common_chat_params common_chat_params_init_qwen3_coder_xml(const common_c
     common_chat_params data;
     data.grammar_lazy = params.tools.is_array() && !params.tools.empty() && params.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
 
-    data.prompt = apply(tmpl, params);
+    json context = {{"enable_thinking", params.enable_thinking}};
+    context.update(params.extra_context);
+    data.prompt = apply(tmpl, params, std::nullopt, std::nullopt, context);
+    data.thinking_forced_open = string_ends_with(data.prompt, "<think>\n");
     data.format = COMMON_CHAT_FORMAT_QWEN3_CODER_XML;
 
     data.preserved_tokens = {
@@ -2929,7 +2933,9 @@ static void system_message_not_supported(json & messages) {
     }
 }
 
-static void func_args_not_string(json & messages) {
+// [llamaR] OpenAI carries arguments as JSON text. Parse once for every Jinja
+// template, before any format-specific transformation of the history.
+static void parse_tool_arguments(json & messages) {
     GGML_ASSERT(messages.is_array());
     for (auto & message : messages) {
         if (message.contains("tool_calls")) {
@@ -2937,10 +2943,11 @@ static void func_args_not_string(json & messages) {
                 if (tool_call.contains("function") && tool_call["function"].contains("arguments")) {
                     auto & args = tool_call["function"]["arguments"];
                     if (args.is_string()) {
-                        try {
-                            args = json::parse(args.get<std::string>());
-                        } catch (const std::exception & e) {
-                            throw std::runtime_error("Failed to parse tool call arguments as JSON: " + std::string(e.what()));
+                        auto parsed = json::parse(args.get_ref<const std::string &>(), nullptr, false);
+                        if (parsed.is_object()) {
+                            args = std::move(parsed);
+                        } else {
+                            LOG_WRN("Tool arguments are not a valid JSON object, preserving the original string.\n");
                         }
                     }
                 }
@@ -3021,6 +3028,7 @@ static common_chat_params common_chat_templates_apply_jinja(
     const auto & src = tmpl.source();
     const auto & caps = tmpl.original_caps();
     params.messages = common_chat_msgs_to_json_oaicompat(inputs.messages, /* concat_text= */ !tmpl.original_caps().requires_typed_content);
+    workaround::parse_tool_arguments(params.messages);
     params.add_generation_prompt = inputs.add_generation_prompt;
     params.tool_choice = inputs.tool_choice;
     params.reasoning_format = inputs.reasoning_format;
@@ -3072,13 +3080,11 @@ static common_chat_params common_chat_templates_apply_jinja(
 
     // Command R7B: : use handler in all cases except json schema (thinking / tools).
     if (src.find("<|END_THINKING|><|START_ACTION|>") != std::string::npos && params.json_schema.is_null()) {
-        workaround::func_args_not_string(params.messages);
         return common_chat_params_init_command_r7b(tmpl, params);
     }
 
     // Granite (IBM) - detects thinking / tools support
     if (src.find("elif thinking") != std::string::npos && src.find("<|tool_call|>") != std::string::npos) {
-        workaround::func_args_not_string(params.messages);
         workaround::use_generic_schema(params.messages);
         workaround::move_tool_calls_to_content(params.messages);
         return common_chat_params_init_granite(tmpl, params);
@@ -3089,7 +3095,6 @@ static common_chat_params common_chat_templates_apply_jinja(
         src.find("<arg_key>") != std::string::npos &&
         src.find("<arg_value>") != std::string::npos &&
         params.json_schema.is_null()) {
-        workaround::func_args_not_string(params.messages);
         if (!params.extra_context.contains("clear_thinking")) {
             // by default, do not clear reasoning_content (added since GLM-4.7)
             params.extra_context["clear_thinking"] = false;
@@ -3097,19 +3102,22 @@ static common_chat_params common_chat_templates_apply_jinja(
         return common_chat_params_init_glm_4_5(tmpl, params);
     }
 
-    // Qwen3-Coder XML format detection (must come before Hermes 2 Pro)
-    // Detect via explicit XML markers unique to Qwen3-Coder to avoid false positives in other templates.
-    // Require presence of <tool_call>, <function=...>, and <parameter=...> blocks.
+    // Retain the older Nemotron and Qwen3-Coder template variants.
     if (src.find("<tool_call>") != std::string::npos &&
         src.find("<function>") != std::string::npos &&
         src.find("<function=") != std::string::npos &&
         src.find("<parameters>") != std::string::npos &&
         src.find("<parameter=") != std::string::npos) {
-        workaround::func_args_not_string(params.messages);
         // Nemotron 3 Nano 30B A3B
         if (src.find("<think>") != std::string::npos) {
             return common_chat_params_init_nemotron_v3(tmpl, params);
         }
+        return common_chat_params_init_qwen3_coder_xml(tmpl, params);
+    }
+
+    // Qwen3.5 emits nested XML parameters without the literal placeholder
+    // tags above. Its <think> tag alone does not imply Nemotron.
+    if (caps.renders_xml_parameters && params.json_schema.is_null()) {
         return common_chat_params_init_qwen3_coder_xml(tmpl, params);
     }
 
@@ -3142,7 +3150,6 @@ static common_chat_params common_chat_templates_apply_jinja(
 
     // Seed-OSS
     if (src.find("<seed:think>") != std::string::npos) {
-        workaround::func_args_not_string(params.messages);
         return common_chat_params_init_seed_oss(tmpl, params, inputs);
     }
 
@@ -3164,7 +3171,6 @@ static common_chat_params common_chat_templates_apply_jinja(
 
     // MiniMax-M2 format detection
     if (src.find("]~!b[") != std::string::npos && src.find("]~b]") != std::string::npos) {
-        workaround::func_args_not_string(params.messages);
         return common_chat_params_init_minimax_m2(tmpl, params);
     }
 
@@ -3218,7 +3224,6 @@ static common_chat_params common_chat_templates_apply_jinja(
     // Llama 3.1, 3.2, 3.3 (also requires date_string so using it even w/o tools)
     if (src.find("<|start_header_id|>ipython<|end_header_id|>") != std::string::npos) {
         auto allow_python_tag_builtin_tools = src.find("<|python_tag|>") != std::string::npos;
-        workaround::func_args_not_string(params.messages);
         return common_chat_params_init_llama_3_x(tmpl, params, allow_python_tag_builtin_tools);
     }
 
@@ -3253,12 +3258,10 @@ static common_chat_params common_chat_templates_apply_jinja(
 
     // Mistral Nemo (w/ tools)
     if (src.find("[TOOL_CALLS]") != std::string::npos) {
-        workaround::func_args_not_string(params.messages);
         return common_chat_params_init_mistral_nemo(tmpl, params);
     }
 
     // Generic fallback
-    workaround::func_args_not_string(params.messages);
     workaround::use_generic_schema(params.messages);
     workaround::move_tool_calls_to_content(params.messages);
     return common_chat_params_init_generic(tmpl, params);

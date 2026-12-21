@@ -172,6 +172,18 @@ struct common_chat_params {
     std::string                         parser;
 };
 
+// Safe to return to a client. Only copy names verified against the schema.
+struct common_chat_xml_error {
+    std::string code, tool, parameter;
+};
+
+// Request-local diagnostics. A schema issue can accompany a complete call.
+struct common_chat_xml_status {
+    common_chat_xml_error validation;
+    bool pending = false;
+    int boundaries = 0;
+};
+
 // per-message parsing syntax
 // should be derived from common_chat_params
 struct common_chat_parser_params {
@@ -182,10 +194,16 @@ struct common_chat_parser_params {
     bool                     thinking_forced_open  = false;
     bool                     parse_tool_calls      = true;
     common_peg_arena         parser                = {};
+    // Qwen XML has unquoted values. Each request carries its own schema.
+    std::map<std::string, std::map<std::string, std::string>> xml_types;
+    std::map<std::string, std::vector<std::string>> xml_required;
+    common_chat_xml_status * xml_status = nullptr;
+    void load_parser(const std::string & serialized);
     common_chat_parser_params() = default;
     common_chat_parser_params(const common_chat_params & chat_params) {
         format               = chat_params.format;
         thinking_forced_open = chat_params.thinking_forced_open;
+        load_parser(chat_params.parser);
     }
 };
 

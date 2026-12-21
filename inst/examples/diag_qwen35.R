@@ -26,8 +26,7 @@ cat("nchar:", nchar(out), "\n\n")
 
 # ---------------------------------------------------------------------------
 # Tool-call diagnostic: which chat FORMAT does Qwen3.5 resolve to with tools?
-# format 1 == GENERIC (the bad fallback). Anything else (e.g. Hermes 2 Pro)
-# means tool calls are <tool_call>{json}</tool_call> and the parser handles them.
+# Format 22 uses Qwen XML. Format 11 uses Hermes JSON.
 # ---------------------------------------------------------------------------
 cat("== chat_build WITH a tool ==\n")
 tools <- list(list(
@@ -49,9 +48,13 @@ cat("grammar_lazy  :", built$grammar_lazy, "\n")
 cat("trigger_pats  :", paste(built$trigger_patterns, collapse = " | "), "\n")
 cat("grammar (head):\n"); cat(substr(built$grammar, 1, 400), "\n")
 
-cat("\n== parse a synthetic Hermes-style tool call ==\n")
-synthetic <- "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>"
-parsed <- llama_chat_parse(synthetic, format = built$format)
+cat("\n== parse a synthetic tool call ==\n")
+synthetic <- if (built$format == 22L) {
+  "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+} else {
+  "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>"
+}
+parsed <- llama_chat_parse(synthetic, format = built$format, parser = built$parser)
 cat("content    :", parsed$content, "\n")
 cat("tool_calls :\n"); print(parsed$tool_calls)
 

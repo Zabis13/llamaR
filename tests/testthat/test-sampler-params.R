@@ -167,8 +167,8 @@ test_that("mirostat still works and now reaches generate_batch too", {
                           sampler = llama_sampler_params(temp = 0.8, mirostat = 2L))
     expect_type(out, "character")
 
-    batch <- llama_generate_batch(ctx, c("Hello", "Goodbye"),
-                                  max_new_tokens = 4L, mirostat = 2L)
+    batch <- capture_native_output(llama_generate_batch(
+        ctx, c("Hello", "Goodbye"), max_new_tokens = 4L, mirostat = 2L))
     expect_length(batch, 2L)
     expect_type(batch[[1]]$text, "character")
 })
@@ -178,8 +178,8 @@ test_that("generate_batch accepts a sampler list and keeps sequences independent
     ctx <- small_ctx(environment(), n_ctx = 512L, n_seq_max = 2L)
 
     sp <- llama_sampler_params(temp = 0.0, dry_multiplier = 0.5)
-    out <- llama_generate_batch(ctx, c("Hello", "Goodbye"),
-                                max_new_tokens = 4L, sampler = sp)
+    out <- capture_native_output(llama_generate_batch(
+        ctx, c("Hello", "Goodbye"), max_new_tokens = 4L, sampler = sp))
     expect_length(out, 2L)
     for (r in out) {
         expect_type(r$text, "character")

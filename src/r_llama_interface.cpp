@@ -1,10 +1,7 @@
 #include <vector>
 #include <atomic>
 #include <thread>
-#include <r_ggml_log.h>
-#if GGMLR_LOG_ABI != 1
-#error "llamaR requires ggmlR log API v1"
-#endif
+#include "r_llama_log.h"
 #include <string>
 #include <cstdlib>
 #include <cstring>
@@ -48,22 +45,16 @@ static void llama_log_callback(ggml_log_level level, const char * text, void * u
     if (!text || verbosity == 0) return;
     if (verbosity == 1 && level != GGML_LOG_LEVEL_ERROR) return;
     if (verbosity == 2 && level == GGML_LOG_LEVEL_DEBUG) return;
-    r_ggml_printf("%s", text);
+    llamar_log_write(0, "%s", text);
 }
 
 void llamaR_mtmd_disconnect_log();
 static SEXP s_abort_callback = nullptr;
 static thread_local bool r_main_thread = false;
+static bool shared_log = false;
 
 static SEXP r_llama_log_connect() {
-    auto get_api = reinterpret_cast<ggmlR_get_log_api_fn>(
-        R_GetCCallable("ggmlR", "ggmlR_get_log_api_v1"));
-    const ggmlR_log_api *api = get_api();
-    if (!api || api->version != GGMLR_LOG_ABI || api->size != sizeof(*api) ||
-        !api->print || !api->flush) {
-        Rf_error("Incompatible ggmlR log API. Reinstall ggmlR, then rebuild llamaR.");
-    }
-    r_ggml_bind_log(api);
+    shared_log = llamar_log_connect();
     r_main_thread = true;
     s_abort_callback = R_NilValue;
     return R_NilValue;
@@ -76,13 +67,12 @@ static SEXP r_llama_log_disconnect() {
         R_ReleaseObject(s_abort_callback);
     s_abort_callback = R_NilValue;
     r_main_thread = false;
-    r_ggml_flush_log();
-    r_ggml_bind_log(nullptr);
+    llamar_log_disconnect();
     return R_NilValue;
 }
 
 static SEXP r_llama_log_drain() {
-    r_ggml_flush_log();
+    llamar_log_flush();
     return R_NilValue;
 }
 
@@ -93,7 +83,7 @@ static SEXP r_llama_log_probe() {
         LOG_ERR("common worker\n");
     });
     worker.join();
-    return R_NilValue;
+    return Rf_ScalarLogical(shared_log);
     LLAMAR_ENTRYPOINT_END
 }
 
@@ -3832,6 +3822,7 @@ extern "C" SEXP r_llama_sampler_free(SEXP r_smpl) {
 // Defined in r_chat_interface.cpp (kept separate so the heavy C++ chat/template
 // headers don't pull into this translation unit).
 extern "C" SEXP r_llama_chat_build(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
+extern "C" SEXP r_llama_chat_build_template(SEXP, SEXP, SEXP, SEXP);
 extern "C" SEXP r_llama_chat_parse(SEXP, SEXP, SEXP, SEXP);
 
 // Multimodal entry points (defined in r_mtmd_interface.cpp)
@@ -3979,6 +3970,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"r_llama_chat_builtin_templates",(DL_FUNC) &r_llama_chat_builtin_templates,0},
     // Tool-aware chat templates + parsing (r_chat_interface.cpp)
     {"r_llama_chat_build",            (DL_FUNC) &r_llama_chat_build,            7},
+    {"r_llama_chat_build_template",   (DL_FUNC) &r_llama_chat_build_template,   4},
     {"r_llama_chat_parse",            (DL_FUNC) &r_llama_chat_parse,            4},
     // LoRA
     {"r_llama_lora_load",             (DL_FUNC) &r_llama_lora_load,             2},

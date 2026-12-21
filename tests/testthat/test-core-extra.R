@@ -22,7 +22,7 @@ test_that("llama_generate_batch returns one completion per prompt", {
     on.exit({ llama_free_context(ctx); llama_free_model(model) }, add = TRUE)
 
     prompts <- c("The capital of France is", "Two plus two equals")
-    out <- llama_generate_batch(ctx, prompts, max_new_tokens = 8L, temp = 0.0)
+    out <- capture_native_output(llama_generate_batch(ctx, prompts, max_new_tokens = 8L, temp = 0.0))
 
     # one result list per prompt, each carrying text / n_tokens / finished_reason.
     expect_type(out, "list")

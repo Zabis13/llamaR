@@ -41,6 +41,7 @@ support them.}
 \value{
 A list with elements \code{prompt}, \code{grammar} (possibly empty),
   \code{format} (integer format id for \code{\link{llama_chat_parse}}),
+  \code{parser} (pass to \code{\link{llama_chat_parse}}),
   \code{grammar_lazy}, \code{additional_stops}, and \code{preserved_tokens}.
 }
 \description{

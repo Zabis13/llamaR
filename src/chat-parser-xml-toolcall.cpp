@@ -180,6 +180,8 @@ void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, 
     GGML_ASSERT(!key_val_sep.empty());
 
     if (tools.is_array() && !tools.empty()) {
+        json xml_types = json::object();
+        json xml_required = json::object();
         data.grammar = build_grammar([&](const common_grammar_builder &builder) {
             auto string_arg_val = form.last_val_end ?
                     builder.add_rule("string-arg-val", make_gbnf_excluding({form.val_end, *form.last_val_end})) :
@@ -193,16 +195,19 @@ void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, 
                 }
                 const auto & function = tool.at("function");
                 if (!function.contains("name") || !function.at("name").is_string()) {
-                    LOG_WRN("Skipping invalid function (invalid name): %s", function.dump(2).c_str());
+                    LOG_WRN("Skipping function with invalid name.\n");
                     continue;
                 }
                 if (!function.contains("parameters") || !function.at("parameters").is_object()) {
-                    LOG_WRN("Skipping invalid function (invalid parameters): %s", function.dump(2).c_str());
+                    LOG_WRN("Skipping function with invalid parameters.\n");
                     continue;
                 }
                 std::string name = function.at("name");
                 auto parameters = function.at("parameters");
                 builder.resolve_refs(parameters);
+                if (data.format == COMMON_CHAT_FORMAT_QWEN3_CODER_XML && !parameters.contains("properties")) {
+                    parameters["properties"] = json::object();
+                }
 
                 struct parameter_rule {
                     std::string symbol_name;
@@ -210,18 +215,26 @@ void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, 
                 };
                 std::vector<parameter_rule> arg_rules;
                 if (!parameters.contains("properties") || !parameters.at("properties").is_object()) {
-                    LOG_WRN("Skipping invalid function (invalid properties): %s", function.dump(2).c_str());
+                    LOG_WRN("Skipping function with invalid properties.\n");
                     continue;
                 } else {
                     std::vector<std::string> requiredParameters;
                     if (parameters.contains("required")) {
                         try { parameters.at("required").get_to(requiredParameters); }
-                        catch (const std::runtime_error&) {
-                            LOG_WRN("Invalid function required parameters, ignoring: %s", function.at("required").dump(2).c_str());
+                        catch (const json::exception &) {
+                            throw std::invalid_argument("Invalid required parameter list");
                         }
                     }
                     sort_uniq(requiredParameters);
+                    if (data.format == COMMON_CHAT_FORMAT_QWEN3_CODER_XML) {
+                        xml_types[name] = json::object();
+                        xml_required[name] = requiredParameters;
+                    }
                     for (const auto & [key, value] : parameters.at("properties").items()) {
+                        if (data.format == COMMON_CHAT_FORMAT_QWEN3_CODER_XML) {
+                            xml_types[name][key] = value.contains("type") && value.at("type").is_string()
+                                ? value.at("type").get<std::string>() : "";
+                        }
                         std::string quoted_key = key;
                         bool required = std::binary_search(requiredParameters.begin(), requiredParameters.end(), key);
                         if (form.key_start.back() == '"' && key_val_sep[0] == '"') {
@@ -285,9 +298,133 @@ void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, 
             );
         });
 
+        // Use the same parser payload as the streaming and blocking APIs.
+        // Only names and declared types are needed, never argument values.
+        if (data.format == COMMON_CHAT_FORMAT_QWEN3_CODER_XML) {
+            data.parser = json{{"types", xml_types}, {"required", xml_required}}.dump();
+        }
         // grammar trigger for tool call
         data.grammar_triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, form.scope_start + form.tool_start });
     }
+}
+
+static json qwen_argument(std::string value, const std::string & type,
+                          const std::string & tool, const std::string & key,
+                          common_chat_xml_error & validation) {
+    // The template frames each raw value with exactly two LFs.
+    if (value.size() >= 2 && value.front() == '\n' && value.back() == '\n') {
+        value = value.substr(1, value.size() - 2);
+    }
+    if (type == "string") return value;
+    if (type.empty()) {
+        LOG_WRN("Qwen XML parameter has no single declared type, keeping text.\n");
+        return value;
+    }
+    if (type == "boolean") {
+        if (value == "True") return true;
+        if (value == "False") return false;
+    }
+    if (type == "null" && value == "None") return nullptr;
+    auto parsed = json::parse(value, nullptr, false);
+    if ((type == "integer" && parsed.is_number_integer()) ||
+        (type == "number"  && parsed.is_number()) ||
+        (type == "boolean" && parsed.is_boolean()) ||
+        (type == "array"   && parsed.is_array()) ||
+        (type == "object"  && parsed.is_object()) ||
+        (type == "null"    && parsed.is_null())) return parsed;
+    // Preserve invalid typed input for clients that validate tool_use.
+    if (validation.code.empty()) validation = {"type_mismatch", tool, key};
+    return value;
+}
+
+// Qwen does not escape tag literals in file contents. Only a structurally
+// valid continuation can delimit a value. Commit the call after validation.
+static void parse_qwen_call(common_chat_msg_parser & builder, const xml_tool_call_format & form) {
+    const auto & input = builder.input();
+    const auto & syntax = builder.syntax();
+    const auto skip_ws = [&](size_t p) {
+        return std::min(input.size(), input.find_first_not_of(" \t\r\n\v\f", p));
+    };
+    const auto at = [&](size_t p, const std::string & tag) {
+        return input.compare(p, tag.size(), tag) == 0;
+    };
+    const auto name_end = [&](size_t p) {
+        const auto end = input.find_first_of("<> \t\r\n\v\f", p);
+        return end != std::string::npos && end != p && input[end] == '>' ? end : std::string::npos;
+    };
+
+    size_t pos = skip_ws(builder.pos() + form.scope_start.size());
+    if (!at(pos, form.tool_start)) throw common_chat_xml_error{"incomplete", {}, {}};
+    pos += form.tool_start.size();
+    const auto end = name_end(pos);
+    if (end == std::string::npos) throw common_chat_xml_error{"incomplete", {}, {}};
+    const auto name = input.substr(pos, end - pos);
+    const auto tool = syntax.xml_types.find(name);
+    const bool known = tool != syntax.xml_types.end();
+    const std::string safe_name = known ? name : "";
+    const std::map<std::string, std::string> empty;
+    const auto & fields = known ? tool->second : empty;
+    common_chat_xml_error validation;
+    if (!known) validation = {"unknown_tool", {}, {}};
+    json args = json::object();
+    pos = skip_ws(end + 1);
+    while (at(pos, form.key_start)) {
+        pos += form.key_start.size();
+        const auto key_end = name_end(pos);
+        if (key_end == std::string::npos) throw common_chat_xml_error{"incomplete", safe_name, {}};
+        const auto key = input.substr(pos, key_end - pos);
+        const auto field = fields.find(key);
+        if (field == fields.end() && validation.code.empty()) {
+            validation = {"unknown_parameter", safe_name, {}};
+        }
+        const auto begin = key_end + 1;
+        auto close = begin;
+        for (;;) {
+            close = input.find(form.val_end, close);
+            if (close == std::string::npos) {
+                throw common_chat_xml_error{"missing_close", safe_name, field == fields.end() ? "" : key};
+            }
+            pos = skip_ws(close + form.val_end.size());
+            if (at(pos, form.tool_end)) {
+                const auto after = skip_ws(pos + form.tool_end.size());
+                if (after == input.size() || at(after, form.scope_end)) break;
+            } else if (at(pos, form.key_start)) {
+                const auto next = pos + form.key_start.size();
+                const auto next_end = name_end(next);
+                if (next_end != std::string::npos) {
+                    const auto candidate = input.substr(next, next_end - next);
+                    if (candidate != key && fields.count(candidate) && !args.contains(candidate)) {
+                        // A literal boundary followed by a known unused field is
+                        // indistinguishable from a real boundary in this format.
+                        if (syntax.xml_status) ++syntax.xml_status->boundaries;
+                        break;
+                    }
+                }
+            }
+            close += form.val_end.size();
+        }
+        args[key] = qwen_argument(input.substr(begin, close - begin),
+                                  field == fields.end() ? "string" : field->second,
+                                  safe_name, key, validation);
+    }
+    if (!at(pos, form.tool_end)) throw common_chat_xml_error{"missing_close", safe_name, {}};
+    pos = skip_ws(pos + form.tool_end.size());
+    if (at(pos, form.scope_end)) pos += form.scope_end.size();
+    else if (pos != input.size()) throw common_chat_xml_error{"missing_close", safe_name, {}};
+    const auto required = syntax.xml_required.find(name);
+    if (required != syntax.xml_required.end()) {
+        for (const auto & key : required->second) {
+            if (!args.contains(key) && validation.code.empty()) {
+                validation = {"missing_required", safe_name, key};
+            }
+        }
+    }
+    if (!validation.code.empty()) {
+        if (!syntax.xml_status) throw validation;
+        if (syntax.xml_status->validation.code.empty()) syntax.xml_status->validation = validation;
+    }
+    builder.add_tool_call(name, "", args.dump());
+    builder.move_to(pos);
 }
 
 /**
@@ -638,6 +775,17 @@ inline bool parse_xml_tool_calls(common_chat_msg_parser & builder, const struct 
  * form.scope_start, form.tool_sep and form.scope_end can be empty.
  */
 bool common_chat_msg_parser::try_consume_xml_tool_calls(const struct xml_tool_call_format & form) {
+    if (syntax_.format == COMMON_CHAT_FORMAT_QWEN3_CODER_XML) {
+        // EOF is a possible closing boundary only on the final pass.
+        if (is_partial_) {
+            if (syntax_.xml_status && input_.size() - pos_ >= form.scope_start.size()) {
+                syntax_.xml_status->pending = true;
+            }
+            throw common_chat_msg_partial_exception("Pending Qwen XML call");
+        }
+        parse_qwen_call(*this, form);
+        return true;
+    }
     auto pos = pos_;
     auto tsize = result_.tool_calls.size();
     try { return parse_xml_tool_calls(*this, form); }
@@ -707,7 +855,9 @@ inline void parse_msg_with_xml_tool_calls(common_chat_msg_parser & builder, cons
     bool reasoning_unclosed = builder.syntax().thinking_forced_open;
     std::string unclosed_reasoning_content("");
     for (;;) {
-        auto tc = try_find_2_literal_splited_by_spaces(builder, form.scope_start, form.tool_start);
+        auto tc = builder.syntax().format == COMMON_CHAT_FORMAT_QWEN3_CODER_XML
+            ? builder.try_find_literal(form.scope_start)
+            : try_find_2_literal_splited_by_spaces(builder, form.scope_start, form.tool_start);
         std::string content;
         std::string tool_call_start;
 

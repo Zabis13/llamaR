@@ -67,7 +67,7 @@ test_that("llama_state_set_data rejects non-raw input and junk bytes", {
     h <- warm_ctx(environment())
 
     expect_error(llama_state_set_data(h$ctx, "not raw"))
-    expect_error(llama_state_set_data(h$ctx, as.raw(c(1, 2, 3))))
+    capture_native_output(expect_error(llama_state_set_data(h$ctx, as.raw(c(1, 2, 3)))))
 })
 
 # --- per-sequence state ----------------------------------------------------
@@ -163,7 +163,7 @@ test_that("llama_state_seq_load_file errors on a missing or invalid file", {
 
     junk <- withr::local_tempfile(fileext = ".bin")
     writeBin(as.raw(rep(0L, 64)), junk)
-    expect_error(llama_state_seq_load_file(h$ctx, junk, seq_id = 0L))
+    capture_native_output(expect_error(llama_state_seq_load_file(h$ctx, junk, seq_id = 0L)))
 })
 
 test_that("state file paths must be single strings", {

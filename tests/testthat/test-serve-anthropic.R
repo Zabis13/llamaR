@@ -105,6 +105,31 @@ test_that(".anthropic_content_to_openai maps tool_use to an OpenAI tool_call", {
     expect_identical(msg$tool_calls[[1]]$`function`$name, "get_weather")
 })
 
+test_that("tool arguments survive Anthropic history and blocking responses", {
+    inputs <- tool_history_inputs()
+    inputs$Nested <- jsonlite::parse_json(
+        '{"obj":{"keys":["one"],"empty":[],"nil":null,"ratio":1.123456789},"values":[1,2]}',
+        simplifyVector = FALSE)
+    msgs <- tool_history(inputs)
+    # Include the outer JSON encoding used by llama_chat_build.
+    wire <- jsonlite::parse_json(jsonlite::toJSON(msgs, auto_unbox = TRUE, null = "null"),
+                                 simplifyVector = FALSE)
+    for (i in seq_along(inputs)) {
+        name <- names(inputs)[i]
+        call <- wire[[2L * i]]$tool_calls[[1L]]
+        result <- wire[[2L * i + 1L]]
+        expect_identical(call[["function"]]$name, name)
+        expect_identical(result$tool_call_id, call$id)
+        expect_identical(result$content, paste0("result_", name))
+        args <- call[["function"]]$arguments
+        expect_type(args, "character")
+        expect_identical(jsonlite::parse_json(args, simplifyVector = FALSE), inputs[[i]])
+        parsed <- list(tool_calls = data.frame(name = name, id = call$id, arguments = args))
+        block <- llamaR:::.anthropic_content_blocks(parsed)[[1L]]
+        expect_identical(block$input, inputs[[i]])
+    }
+})
+
 test_that(".anthropic_content_to_openai maps tool_result to a tool message", {
     blocks <- list(list(type = "tool_result", tool_use_id = "tu_1",
                         content = "sunny"))

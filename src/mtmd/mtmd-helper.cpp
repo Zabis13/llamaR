@@ -17,7 +17,7 @@
 #include <cstring>
 #include <vector>
 
-#include <r_ggml_log.h>
+#include "r_llama_log.h"
 
 //#define MTMD_AUDIO_DEBUG
 
@@ -57,7 +57,7 @@ struct mtmd_helper_logger {
         (void) level;
         (void) user_data;
         // This TU also embeds miniaudio and cannot use the stdio macros.
-        r_ggml_fprintf(nullptr, "%s", text);
+        llamar_log_write(1, "%s", text);
     };
 
     ggml_log_callback log_callback = default_callback;

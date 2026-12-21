@@ -15,16 +15,16 @@ llama_chat_parse(input, format, is_partial = FALSE, parser = NULL)
 \item{is_partial}{Set \code{TRUE} when \code{input} is an incomplete stream
 prefix (enables partial/streaming-tolerant parsing).}
 
-\item{parser}{Serialized PEG parser arena as returned in
-\code{llama_chat_build()$parser}. Required for PEG-based formats
-(\code{PEG_SIMPLE}/\code{PEG_NATIVE}/\code{PEG_CONSTRUCTED}, e.g. Mistral /
-Ministral); ignored otherwise. Pass \code{llama_chat_build()$parser}
-straight through.}
+\item{parser}{Pass \code{llama_chat_build()$parser} from the same request.
+PEG formats need the parser arena. Qwen XML calls need the tool schema.}
 }
 \value{
 A list with \code{content}, \code{reasoning_content}, and
   \code{tool_calls} — the latter a data frame with columns \code{name},
   \code{arguments} (a JSON string), and \code{id} (zero rows if none).
+  Qwen XML calls are returned only on the final pass. Invalid calls return
+  zero rows, a message in \code{content} and a \code{parse_error} list
+  with \code{code}, \code{tool} and \code{parameter}. Unknown names are omitted.
 }
 \description{
 Inverse of the formatting done by \code{\link{llama_chat_build}}: takes the

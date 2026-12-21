@@ -45,6 +45,7 @@ SOURCES_CPP = \
   unicode.cpp \
   unicode-data.cpp \
   r_llama_interface.cpp \
+  r_llama_log.cpp \
   r_chat_interface.cpp \
   r_mtmd_interface.cpp
 
@@ -85,7 +86,7 @@ MTMD_CPP = $(wildcard mtmd/*.cpp mtmd/models/*.cpp)
 OBJECTS = $(SOURCES_CPP:.cpp=.o) $(CHAT_CPP:.cpp=.o) $(JINJA_CPP:.cpp=.o) $(MODELS_CPP:.cpp=.o) $(MTMD_CPP:.cpp=.o)
 
 # Force include R compatibility header for files using stderr/stdout
-# Redirect console output through ggmlR's thread-aware log sink.
+# Redirect console output through the thread-aware log adapter.
 llama-grammar.o: PKG_CPPFLAGS += -include r_llama_compat.h
 llama-impl.o: PKG_CPPFLAGS += -include r_llama_compat.h
 llama-quant.o: PKG_CPPFLAGS += -include r_llama_compat.h

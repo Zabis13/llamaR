@@ -212,6 +212,7 @@ llama_serve_openai <- function(model_path, port = 11434L,
         sample(c(0:9, letters), 24, replace = TRUE), collapse = ""))
 
     app <- drogonR::dr_app()
+    finalize_xml <- .xml_finalizer()
 
     # --- GET /v1/models ---
     app <- drogonR::dr_get(app, "/v1/models", function(req) {
@@ -320,7 +321,7 @@ llama_serve_openai <- function(model_path, port = 11434L,
             }
             chunks <- c(chunks, llama_gen_end(st))
             raw <- paste0(chunks, collapse = "")
-            parsed <- parse_out(raw)
+            parsed <- finalize_xml(parse_out(raw), .xml_session(body, req), n_completion)
             tcs    <- .openai_tool_calls(parsed)
             finish <- .openai_finish_reason(parsed,
                                             n_completion >= args$max_new_tokens)
@@ -408,6 +409,7 @@ llama_serve_openai <- function(model_path, port = 11434L,
 
                     parsed <- parse_out(paste0(state$text, collapse = ""),
                                         is_partial = TRUE)
+                    if (isTRUE(parsed$xml_pending)) state$tool_frozen <- TRUE
                     # A tool call surfacing means the tail is markup, not prose:
                     # freeze the text stream and let the finish chunk carry the
                     # calls, so the markup never leaks to the client.
@@ -429,17 +431,20 @@ llama_serve_openai <- function(model_path, port = 11434L,
                 tail <- llama_gen_end(st)
                 state$finishing <- TRUE
                 if (raw_ok) {
+                    finalize_xml(list(), .xml_session(body, req), state$n)
                     if (nzchar(tail)) {
                         return(emit(.openai_chunk(id, model_id, created,
                                                   list(content = tail)), s))
                     }
                 } else {
                     state$text <- c(state$text, tail)
-                    state$parsed <- parse_out(paste0(state$text, collapse = ""))
+                    state$parsed <- finalize_xml(parse_out(paste0(state$text, collapse = "")),
+                                                  .xml_session(body, req), state$n, state$emitted)
                     # Whatever content the final parse reveals beyond what was
                     # streamed goes out now (all of it, for deferred formats).
                     full <- state$parsed$content %||% ""
-                    if (!state$tool_frozen && startsWith(full, state$emitted) &&
+                    if ((!state$tool_frozen || !is.null(state$parsed$parse_error)) &&
+                        startsWith(full, state$emitted) &&
                         nchar(full) > nchar(state$emitted)) {
                         delta <- substr(full, nchar(state$emitted) + 1L, nchar(full))
                         state$emitted <- full

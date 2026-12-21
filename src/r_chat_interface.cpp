@@ -8,7 +8,7 @@
 //       messages + tools, returning the prompt string plus the grammar and
 //       format id needed to constrain and later parse the model's output.
 //
-//   r_llama_chat_parse(input, format_id, is_partial)
+//   r_llama_chat_parse(input, format_id, is_partial, parser)
 //       Parses raw model output for the given format id back into
 //       content / reasoning_content / tool_calls.
 //
@@ -59,27 +59,31 @@ SEXP make_utf8_string(const std::string & s) {
 // r_llama_chat_build
 // ----------------------------------------------------------------------------
 
-extern "C" SEXP r_llama_chat_build(SEXP r_model, SEXP r_messages_json,
-                                   SEXP r_tools_json, SEXP r_tool_choice,
-                                   SEXP r_json_schema, SEXP r_add_gen,
-                                   SEXP r_enable_thinking) {
+static SEXP chat_build(SEXP r_model, SEXP r_template, SEXP r_messages_json,
+                       SEXP r_tools_json, SEXP r_tool_choice, SEXP r_json_schema,
+                       SEXP r_add_gen, SEXP r_enable_thinking) {
     char err[1024];
     // NB: argument reading sits inside the try as well — llamar_ptr_arg()
     // reports a bad handle by throwing, and an exception escaping into R's C
     // code calls std::terminate() rather than raising an R error.
     try {
-        const llama_model * model =
-            (const llama_model *) llamar_ptr_arg(r_model, "model");
+        const llama_model * model = nullptr;
+        const auto source = sexp_to_string(r_template);
+        if (r_template == R_NilValue) {
+            model = (const llama_model *) llamar_ptr_arg(r_model, "model");
+        } else if (source.empty()) {
+            llamar_error("llamaR: chat template must not be empty");
+        }
 
         const std::string messages_json = sexp_to_string(r_messages_json);
         const std::string tools_json    = sexp_to_string(r_tools_json);
         const std::string tool_choice   = sexp_to_string(r_tool_choice);
         const std::string json_schema   = sexp_to_string(r_json_schema);
-        const bool add_gen        = Rf_asLogical(r_add_gen) == TRUE;
+        const bool add_gen = r_template != R_NilValue || Rf_asLogical(r_add_gen) == TRUE;
         const bool enable_thinking = Rf_asLogical(r_enable_thinking) == TRUE;
 
         common_chat_templates_ptr tmpls =
-            common_chat_templates_init(model, /* chat_template_override = */ "");
+            common_chat_templates_init(model, source);
 
         common_chat_templates_inputs inputs;
         inputs.use_jinja = true;
@@ -134,13 +138,10 @@ extern "C" SEXP r_llama_chat_build(SEXP r_model, SEXP r_messages_json,
         }
 
         // Pack: prompt, grammar, format(int), grammar_lazy(bool),
-        //       additional_stops, preserved_tokens, parser(serialized PEG arena),
+        //       additional_stops, preserved_tokens, parser(PEG arena or XML schema),
         //       trigger_patterns(chr), trigger_tokens(int)
         //
-        // `parser` is the serialized PEG parser arena (common_peg_arena::save()).
-        // PEG-based formats (PEG_SIMPLE/NATIVE/CONSTRUCTED) are parsed by
-        // common_chat_peg_parse(), which needs this arena; chat_parse() passes
-        // it back in. Empty for non-PEG formats.
+        // chat_parse() receives the parser payload from the same request.
         const char * names[] = {"prompt", "grammar", "format", "grammar_lazy",
                                 "additional_stops", "preserved_tokens", "parser",
                                 "trigger_patterns", "trigger_tokens", ""};
@@ -167,7 +168,7 @@ extern "C" SEXP r_llama_chat_build(SEXP r_model, SEXP r_messages_json,
         }
         SET_VECTOR_ELT(result, 5, preserved);
 
-        // parser arena: serialized JSON (empty string for non-PEG formats)
+        // Format-specific parser data: PEG arena or XML parameter types.
         SET_VECTOR_ELT(result, 6, make_utf8_string(params.parser));
 
         SEXP tpat = PROTECT(Rf_allocVector(STRSXP, (R_xlen_t) trigger_patterns.size()));
@@ -203,6 +204,17 @@ extern "C" SEXP r_llama_chat_build(SEXP r_model, SEXP r_messages_json,
     llamar_raise_(err);
 }
 
+extern "C" SEXP r_llama_chat_build(SEXP model, SEXP messages, SEXP tools,
+                                   SEXP choice, SEXP schema, SEXP add_gen, SEXP thinking) {
+    return chat_build(model, R_NilValue, messages, tools, choice, schema, add_gen, thinking);
+}
+
+// Exercise the same Jinja renderer and format selection without GGUF weights.
+extern "C" SEXP r_llama_chat_build_template(SEXP source, SEXP messages, SEXP tools, SEXP thinking) {
+    return chat_build(R_NilValue, source, messages, tools, R_NilValue, R_NilValue,
+                      R_NilValue, thinking);
+}
+
 // ----------------------------------------------------------------------------
 // r_llama_chat_parse
 // ----------------------------------------------------------------------------
@@ -214,7 +226,6 @@ extern "C" SEXP r_llama_chat_parse(SEXP r_input, SEXP r_format, SEXP r_is_partia
     // chat_build: anything that throws must not escape into R's C code.
     try {
         const std::string input  = sexp_to_string(r_input);
-        const std::string parser = sexp_to_string(r_parser);
         const int format_id      = Rf_asInteger(r_format);
         const bool is_partial    = Rf_asLogical(r_is_partial) == TRUE;
 
@@ -226,17 +237,29 @@ extern "C" SEXP r_llama_chat_parse(SEXP r_input, SEXP r_format, SEXP r_is_partia
         common_chat_parser_params syntax;
         syntax.format = (common_chat_format) format_id;
         syntax.parse_tool_calls = true;
-        // PEG formats need the serialized parser arena from chat_build().
-        if (!parser.empty()) {
-            syntax.parser.load(parser);
+        // Qwen streaming only locates the start of markup. Avoid decoding
+        // the complete tool catalog on every incremental text update.
+        if (!is_partial || syntax.format != COMMON_CHAT_FORMAT_QWEN3_CODER_XML) {
+            syntax.load_parser(sexp_to_string(r_parser));
         }
 
-        common_chat_msg msg = common_chat_parse(input, is_partial, syntax);
+        common_chat_msg msg;
+        common_chat_xml_status status;
+        syntax.xml_status = &status;
+        common_chat_xml_error issue;
+        try {
+            msg = common_chat_parse(input, is_partial, syntax);
+            issue = status.validation;
+        } catch (const common_chat_xml_error & e) {
+            // Discard the entire batch, even if an earlier call was complete.
+            issue = e;
+        }
 
         // Pack: content, reasoning_content,
         //       tool_calls = data.frame-ish list(name, arguments, id)
         const char * names[] = {"content", "reasoning_content",
-                                "tool_names", "tool_arguments", "tool_ids", ""};
+                                "tool_names", "tool_arguments", "tool_ids", "xml_error",
+                                "xml_pending", "xml_boundaries", ""};
         SEXP result = PROTECT(Rf_mkNamed(VECSXP, names));
 
         SET_VECTOR_ELT(result, 0, make_utf8_string(msg.content));
@@ -255,6 +278,17 @@ extern "C" SEXP r_llama_chat_parse(SEXP r_input, SEXP r_format, SEXP r_is_partia
         SET_VECTOR_ELT(result, 2, tnames);
         SET_VECTOR_ELT(result, 3, targs);
         SET_VECTOR_ELT(result, 4, tids);
+        if (!issue.code.empty()) {
+            const char * fields[] = {"code", "tool", "parameter", ""};
+            SEXP error_info = PROTECT(Rf_mkNamed(VECSXP, fields));
+            SET_VECTOR_ELT(error_info, 0, make_utf8_string(issue.code));
+            SET_VECTOR_ELT(error_info, 1, make_utf8_string(issue.tool));
+            SET_VECTOR_ELT(error_info, 2, make_utf8_string(issue.parameter));
+            SET_VECTOR_ELT(result, 5, error_info);
+            UNPROTECT(1);
+        }
+        SET_VECTOR_ELT(result, 6, Rf_ScalarLogical(status.pending));
+        SET_VECTOR_ELT(result, 7, Rf_ScalarInteger(status.boundaries));
 
         UNPROTECT(4);  // tnames, targs, tids, result
         return result;

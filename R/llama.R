@@ -1522,6 +1522,7 @@ llama_chat_apply_template <- function(messages, template = NULL, add_generation_
 #'   support them.
 #' @return A list with elements \code{prompt}, \code{grammar} (possibly empty),
 #'   \code{format} (integer format id for \code{\link{llama_chat_parse}}),
+#'   \code{parser} (pass to \code{\link{llama_chat_parse}}),
 #'   \code{grammar_lazy}, \code{additional_stops}, and \code{preserved_tokens}.
 #' @seealso [llama_chat_parse], [llama_serve_anthropic]
 #' @export
@@ -1555,21 +1556,26 @@ llama_chat_build <- function(model, messages, tools = NULL, tool_choice = NULL,
 #'   \code{llama_chat_build()$format}.
 #' @param is_partial Set \code{TRUE} when \code{input} is an incomplete stream
 #'   prefix (enables partial/streaming-tolerant parsing).
-#' @param parser Serialized PEG parser arena as returned in
-#'   \code{llama_chat_build()$parser}. Required for PEG-based formats
-#'   (\code{PEG_SIMPLE}/\code{PEG_NATIVE}/\code{PEG_CONSTRUCTED}, e.g. Mistral /
-#'   Ministral); ignored otherwise. Pass \code{llama_chat_build()$parser}
-#'   straight through.
+#' @param parser Pass \code{llama_chat_build()$parser} from the same request.
+#'   PEG formats need the parser arena. Qwen XML calls need the tool schema.
 #' @return A list with \code{content}, \code{reasoning_content}, and
 #'   \code{tool_calls} — the latter a data frame with columns \code{name},
 #'   \code{arguments} (a JSON string), and \code{id} (zero rows if none).
+#'   Qwen XML calls are returned only on the final pass. Invalid calls return
+#'   zero rows, a message in \code{content} and a \code{parse_error} list
+#'   with \code{code}, \code{tool} and \code{parameter}. Unknown names are omitted.
 #' @seealso [llama_chat_build]
 #' @export
 llama_chat_parse <- function(input, format, is_partial = FALSE, parser = NULL) {
+    .chat_parse(input, format, is_partial, parser)
+}
+
+.chat_parse <- function(input, format, is_partial = FALSE, parser = NULL,
+                        client_validation = FALSE) {
     res <- .Call("r_llama_chat_parse",
                  as.character(input), as.integer(format), as.logical(is_partial),
                  if (is.null(parser)) NULL else as.character(parser))
-    list(
+    out <- list(
         content           = res$content,
         reasoning_content = res$reasoning_content,
         tool_calls = data.frame(
@@ -1579,6 +1585,18 @@ llama_chat_parse <- function(input, format, is_partial = FALSE, parser = NULL) {
             stringsAsFactors = FALSE
         )
     )
+    if (isTRUE(res$xml_pending)) out$xml_pending <- TRUE
+    if (client_validation && res$xml_boundaries > 0L) out$xml_boundaries <- res$xml_boundaries
+    if (client_validation && nrow(out$tool_calls) > 0L) {
+        # A complete call can be checked by Claude Code, which returns
+        # tool_result with is_error using the actual call id.
+        out$schema_error <- res$xml_error
+    } else if (!is.null(res$xml_error)) {
+        out$tool_calls <- out$tool_calls[0L, , drop = FALSE]
+        out$parse_error <- res$xml_error
+        out$content <- .xml_parse_message(res$xml_error)
+    }
+    out
 }
 
 # ============================================================

@@ -17,6 +17,10 @@
 #   VISION_MODEL= MMPROJ= bash claude_code_launcher.sh   # text-only (no vision)
 #   bash claude_code_launcher.sh /models/other.gguf 11435  # different text model
 #   LLAMAR_TRACE_TOKENS=862 bash claude_code_launcher.sh /models/other.gguf
+#   LLAMAR_TRACE_REQUEST=23 bash claude_code_launcher.sh /models/other.gguf
+# TRACE_REQUEST captures one queue ticket without changing sampling. Private
+# trace files contain the prompt and raw probabilities for
+# the sampled end-of-generation token and its preceding step.
 # Diagnostic mode accepts one matching text request (temperature 0, seed 42,
 # penalty 1). Other requests get HTTP 400. The private trace contains the prompt.
 

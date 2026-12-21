@@ -1113,12 +1113,12 @@ test_that("perf_print does not error", {
     skip_if_no_model()
 
     llama_generate(shared_ctx, "Hello", max_new_tokens = 3L, temp = 0)
-    expect_no_error(llama_perf_print(shared_ctx))
+    expect_no_error(capture_native_output(llama_perf_print(shared_ctx)))
 })
 
 test_that("memory_breakdown_print does not error", {
     skip_if_no_model()
-    expect_no_error(llama_memory_breakdown_print(shared_ctx))
+    expect_no_error(capture_native_output(llama_memory_breakdown_print(shared_ctx)))
 })
 
 # ============================================================
@@ -1195,10 +1195,10 @@ test_that("abort callback that returns TRUE aborts immediately", {
     on.exit(llama_set_abort_callback(shared_ctx, NULL))
 
     # aborted generation should either return empty string or error — both are acceptable
-    result <- tryCatch(
+    result <- capture_native_output(tryCatch(
         llama_generate(shared_ctx, "Hello", max_new_tokens = 20L, temp = 0),
         error = function(e) ""
-    )
+    ))
     # Either way, no crash
     expect_true(is.character(result))
 })

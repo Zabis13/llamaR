@@ -24,7 +24,7 @@
 
 #include <memory>
 #include <atomic>
-#include <r_ggml_log.h>
+#include "r_llama_log.h"
 #include <string>
 #include <vector>
 
@@ -68,7 +68,7 @@ static void r_mtmd_log_callback(ggml_log_level level, const char * text, void * 
     if (!text || verbosity == 0) return;
     if (verbosity == 1 && level != GGML_LOG_LEVEL_ERROR) return;
     if (verbosity == 2 && level == GGML_LOG_LEVEL_DEBUG) return;
-    r_ggml_printf("%s", text);
+    llamar_log_write(0, "%s", text);
 }
 
 void llamaR_mtmd_disconnect_log() {

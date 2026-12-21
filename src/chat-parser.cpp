@@ -131,6 +131,17 @@ static void parse_json_tool_calls(
     }
 }
 
+void common_chat_parser_params::load_parser(const std::string & serialized) {
+    if (serialized.empty()) return;
+    if (format == COMMON_CHAT_FORMAT_QWEN3_CODER_XML) {
+        const auto schema = json::parse(serialized);
+        schema.at("types").get_to(xml_types);
+        schema.at("required").get_to(xml_required);
+    } else {
+        parser.load(serialized);
+    }
+}
+
 common_chat_msg_parser::common_chat_msg_parser(const std::string & input, bool is_partial, const common_chat_parser_params & syntax)
     : input_(input), is_partial_(is_partial), syntax_(syntax)
 {
@@ -910,7 +921,6 @@ static void common_chat_parse_qwen3_coder_xml(common_chat_msg_parser & builder) 
         form.val_end     = "</parameter>";
         form.tool_end    = "</function>";
         form.scope_end   = "</tool_call>";
-        form.trim_raw_argval = true;
         return form;
     })();
     builder.consume_reasoning_with_xml_tool_calls(form);
@@ -1527,7 +1537,7 @@ static void common_chat_parse_content_only(common_chat_msg_parser & builder) {
 }
 
 static void common_chat_parse(common_chat_msg_parser & builder) {
-    LOG_DBG("Parsing input with format %s: %s\n", common_chat_format_name(builder.syntax().format), builder.input().c_str());
+    LOG_DBG("Parsing input with format %s\n", common_chat_format_name(builder.syntax().format));
 
     switch (builder.syntax().format) {
         case COMMON_CHAT_FORMAT_CONTENT_ONLY:
@@ -1635,7 +1645,7 @@ common_chat_msg common_chat_parse(const std::string & input, bool is_partial, co
         }
     }
     auto msg = builder.result();
-    if (!is_partial) {
+    if (!is_partial && syntax.format != COMMON_CHAT_FORMAT_QWEN3_CODER_XML) {
         LOG_DBG("Parsed message: %s\n", common_chat_msgs_to_json_oaicompat({msg}).at(0).dump().c_str());
     }
     return msg;

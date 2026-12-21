@@ -91,9 +91,10 @@ test_that("schema regex classes become valid GBNF and bad samplers fail safely",
                          json_schema = schema)$grammar
     }
     for (trigger in list(NULL, "start")) {
-        expect_error(llama_sampler_chain_from_params(ctx, params, 'root ::= "\\q"',
-                                                     trigger_patterns = trigger),
-                     "invalid GBNF")
+        capture_native_output(expect_error(
+            llama_sampler_chain_from_params(ctx, params, 'root ::= "\\q"',
+                                            trigger_patterns = trigger),
+            "invalid GBNF"))
     }
     expect_match(grammar("\\d+"), "char* ([0-9]+) char*", fixed = TRUE)
     g <- grammar("^\\d+\\D\\w+\\W\\s\\S[\\d_]+$")

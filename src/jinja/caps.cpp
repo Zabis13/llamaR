@@ -21,7 +21,8 @@ using caps_analyze_fn = std::function<void(bool, value &, value &)>;
 static void caps_try_execute(jinja::program & prog,
                              const caps_json_fn & messages_fn,
                              const caps_json_fn & tools_fn,
-                             const caps_analyze_fn & analyze_fn) {
+                             const caps_analyze_fn & analyze_fn,
+                             std::string * rendered = nullptr) {
     context ctx;
     ctx.is_get_stats = true;
     jinja::global_from_json(ctx, json{
@@ -38,7 +39,10 @@ static void caps_try_execute(jinja::program & prog,
     bool success = false;
     try {
         jinja::runtime runtime(ctx);
-        runtime.execute(prog);
+        const auto output = runtime.execute(prog);
+        if (rendered) {
+            *rendered = runtime.gather_string_parts(output)->as_string().str();
+        }
         success = true;
     } catch (const std::exception & e) {
         JJ_DEBUG("Exception during execution: %s", e.what());
@@ -67,6 +71,7 @@ std::map<std::string, bool> caps::to_map() const {
         {"supports_tools", supports_tools},
         {"supports_tool_calls", supports_tool_calls},
         {"supports_parallel_tool_calls", supports_parallel_tool_calls},
+        {"renders_xml_parameters", renders_xml_parameters},
         {"supports_system_role", supports_system_role},
         {"supports_preserve_reasoning", supports_preserve_reasoning},
     };
@@ -145,7 +150,9 @@ caps caps_get(jinja::program & prog) {
         }
     );
 
-    // case: tools support
+    // Inspect the existing synthetic call, never the user's messages. A template
+    // can mention XML examples in its instructions but render JSON in history.
+    std::string tool_render;
     caps_try_execute(
         prog,
         [&]() {
@@ -219,9 +226,12 @@ caps caps_get(jinja::program & prog) {
 
             auto & tool_name = tools->at(0)->at("function")->at("name");
             caps_print_stats(tool_name, "tools[0].function.name");
-            if (!tool_name->stats.used) {
+            if (!tool_name->stats.used && tool_render.find("Tool description") == std::string::npos) {
                 result.supports_tools = false;
             }
+            result.renders_xml_parameters = tool_render.find(
+                "<tool_call>\n<function=tool1>\n<parameter=arg>\nvalue\n</parameter>\n"
+                "</function>\n</tool_call>") != std::string::npos;
 
             auto & tool_calls = messages->at(1)->at("tool_calls");;
             caps_print_stats(tool_calls, "messages[1].tool_calls");
@@ -235,7 +245,8 @@ caps caps_get(jinja::program & prog) {
             if (!tool_call_1->stats.used) {
                 result.supports_parallel_tool_calls = false;
             }
-        }
+        },
+        &tool_render
     );
 
     // case: preserve reasoning content in chat history

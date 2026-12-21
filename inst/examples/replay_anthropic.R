@@ -58,10 +58,9 @@ replay <- function(kind) {
     st <- do.call(llama_gen_begin_at, c(list(ctx, length(ids), max_new_tokens = limit),
                                        sampling, input$constraints))
     output <- integer()
+    trace <- llamaR:::.trace_state(dest)
     for (step in seq_len(limit)) {
-        chunk <- if (step <= 5L || step %% 50L == 0L) {
-            llamaR:::.trace_step(dest, model, ctx, st, step)
-        } else llama_gen_next(st)
+        chunk <- llamaR:::.trace_step(trace, model, ctx, st, step)
         if (is.null(chunk)) break
         output <- c(output, .Call("r_llama_last_token", st, PACKAGE = "llamaR"))
     }

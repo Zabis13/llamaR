@@ -66,8 +66,9 @@
                 type = "function",
                 "function" = list(
                     name      = b$name %||% "",
-                    arguments = jsonlite::toJSON(b$input %||% stats::setNames(list(), character()),
-                                                 auto_unbox = TRUE)
+                    arguments = as.character(jsonlite::toJSON(
+                        b$input %||% stats::setNames(list(), character()),
+                        auto_unbox = TRUE, null = "null", digits = NA))
                 )
             )
         } else if (type == "tool_result") {
@@ -246,8 +247,8 @@
     tc <- parsed$tool_calls
     if (!is.null(tc) && nrow(tc) > 0) {
         for (i in seq_len(nrow(tc))) {
-            input <- tryCatch(jsonlite::fromJSON(tc$arguments[i]),
-                              error = function(e) list())
+            input <- tryCatch(jsonlite::parse_json(tc$arguments[i], simplifyVector = FALSE),
+                              error = function(e) stats::setNames(list(), character()))
             blocks[[length(blocks) + 1]] <- list(
                 type  = "tool_use",
                 id    = if (nzchar(tc$id[i])) tc$id[i] else
@@ -541,6 +542,7 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
     # The first remaining ticket is always next, even after cancellations.
     ctx_busy <- FALSE
     q_next <- 1L
+    finalize_xml <- .xml_finalizer()
     q_waiting <- integer(0)    # tickets still waiting (for skip-on-disconnect)
 
     new_id <- function() paste0("msg_", paste0(
@@ -710,7 +712,17 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
         # Keep the wire stop reason compatible with Anthropic clients.
         parse_final <- function(raw) {
             if (is.null(state$guard)) {
-                return(llama_chat_parse(raw, format = built$format, parser = built$parser))
+                parsed <- .chat_parse(raw, format = built$format, parser = built$parser,
+                                      client_validation = TRUE)
+                if (!is.null(state$trace) && !is.null(parsed$xml_boundaries)) {
+                    .trace_append(state$trace, sprintf(
+                        "XML_BOUNDARY decision=next_parameter count=%d", parsed$xml_boundaries))
+                }
+                return(finalize_xml(parsed, .xml_session(body, req), state$n,
+                    state$emitted, function(fmt, ...) {
+                        log_event(fmt, ...)
+                        if (!is.null(state$trace)) .trace_append(state$trace, sprintf(fmt, ...))
+                    }))
             }
             list(content = paste0(state$emitted, "\n[Generation stopped: ", state$guard, "]"),
                  tool_calls = NULL)
@@ -959,7 +971,7 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                         prompt = built$prompt, tokens = tokens, format = built$format,
                         sampling = sampling, constraints = constraints, max_tokens = req_max,
                         flash = llama_context_flash_attn(ctx)))
-                    state$trace <- file.path(path, "server.txt")
+                    state$trace <- .trace_state(file.path(path, "server.txt"))
                     log_event("TRACE directory=%s", path)
                 }
                 state$phase <- "prefill"
@@ -1015,7 +1027,7 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                     step <- state$n + 1L
                     if (elapsed() - state$gen_start >= limits$timeout) {
                         state$guard <- "timeout"
-                    } else if (!is.null(state$trace) && (step <= 5L || step %% 50L == 0L)) {
+                    } else if (!is.null(state$trace)) {
                         chunk <- .trace_step(state$trace, model, ctx, st, step)
                     } else {
                         chunk <- llama_gen_next(st)
@@ -1080,6 +1092,7 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                     raw <- paste0(state$text, collapse = "")
                     parsed <- llama_chat_parse(raw, format = built$format,
                                                is_partial = TRUE, parser = built$parser)
+                    if (isTRUE(parsed$xml_pending)) state$tool_frozen <- TRUE
                     # A tool_call surfacing means the tail is markup, not prose:
                     # freeze now and let finalize emit the tool_use blocks.
                     if (!is.null(parsed$tool_calls) && nrow(parsed$tool_calls) > 0) {
@@ -1129,7 +1142,8 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                 # client sees an ordinary (chunked) JSON response, not SSE.
                 if (!stream) {
                     body_json <- as.character(jsonlite::toJSON(
-                        build_message_body(raw, state$n), auto_unbox = TRUE))
+                        build_message_body(raw, state$n), auto_unbox = TRUE,
+                        null = "null", digits = NA))
                     finish(reason)
                     return(list(chunk = body_json, state = s, done = TRUE))
                 }
@@ -1141,7 +1155,8 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                 # path that unwraps {"response": "..."} into clean text.
                 txt <- if (isTRUE(strip_thinking)) .strip_thinking(parsed$content %||% "")
                        else parsed$content %||% ""
-                if ((defer_stream || !is.null(state$guard)) && !isTRUE(state$block_open) && nzchar(txt)) {
+                if ((defer_stream || !is.null(state$guard) || !is.null(parsed$parse_error)) &&
+                    !isTRUE(state$block_open) && nzchar(txt)) {
                     state$block_open <- TRUE
                     frames <- c(frames,
                         sse("content_block_start", list(

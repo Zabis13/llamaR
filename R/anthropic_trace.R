@@ -37,28 +37,68 @@
                  lines), file.path(path, "input.txt"))
 }
 
-.trace_top5 <- function(logits) {
+.trace_top5 <- function(logits, sampled, eog) {
     finite <- is.finite(logits)
     pos_inf <- logits == Inf & !is.na(logits)
     ids <- utils::head(order(logits, decreasing = TRUE, na.last = NA), 5L)
-    prob <- rep(NA_real_, length(ids))
+    # Include the sampled and terminal IDs even when outside the top five.
+    indices <- c(sampled + 1L, eog + 1L, ids)
+    prob <- rep(NA_real_, length(indices))
     if (all(finite | logits == -Inf, na.rm = TRUE) && !anyNA(logits) && any(finite)) {
         weights <- exp(logits - max(logits))
-        prob <- weights[ids] / sum(weights)
+        prob <- weights[indices] / sum(weights)
     }
-    sprintf("nan=%d +inf=%d -inf=%d top5(id/logit/p)=%s",
-            sum(is.na(logits)), sum(pos_inf), sum(logits == -Inf, na.rm = TRUE),
-            paste(sprintf("%d/%.9g/%.9g", ids - 1L, logits[ids], prob), collapse = " "))
+    sprintf("raw_p=%.9g eog_id=%d eog_p=%.9g nan=%d +inf=%d -inf=%d top5(id/logit/p)=%s",
+            prob[1], eog, prob[2], sum(is.na(logits)), sum(pos_inf),
+            sum(logits == -Inf, na.rm = TRUE),
+            paste(sprintf("%d/%.9g/%.9g", ids - 1L, logits[ids], prob[-(1:2)]), collapse = " "))
 }
 
-# Read the same last row the sampler sees, before filtering or penalties.
-.trace_step <- function(path, model, ctx, st, step) {
-    stats <- .trace_top5(llama_get_logits_ith(ctx, -1L))
-    chunk <- llama_gen_next(st)
-    id <- .Call("r_llama_last_token", st, PACKAGE = "llamaR")
+.trace_state <- function(path) {
+    trace <- new.env(parent = emptyenv())
+    trace$path <- path
+    trace
+}
+
+.trace_eog_kind <- function(piece) {
+    if (identical(piece, "<|im_end|>")) return("im_end")
+    if (piece %in% c("<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"))
+        return("unexpected_chat_eog")
+    "other_eog"
+}
+
+.trace_record <- function(trace, step, id, logits, terminal = NULL) {
+    current <- list(step = step, id = id, logits = logits)
+    if (is.null(terminal)) {
+        trace$previous <- current
+        return(invisible(NULL))
+    }
+    line <- function(row, kind) {
+        sprintf("step=%d sampled=%d event=%s %s", row$step, row$id, kind,
+                .trace_top5(row$logits, row$id, id))
+    }
+    rows <- c(if (!is.null(trace$previous)) line(trace$previous, "before_eog"),
+              line(current, paste(.trace_eog_kind(terminal), encodeString(terminal, quote = '"'))))
+    trace$previous <- NULL
+    .trace_append(trace, rows)
+}
+
+.trace_append <- function(trace, rows) {
     mask <- Sys.umask("0077")
     on.exit(Sys.umask(mask))
-    cat(sprintf("step=%d sampled=%s %s\n", step, .trace_token(model, ctx, id), stats),
-        file = path, append = TRUE)
+    cat(rows, sep = "\n", file = trace$path, append = TRUE)
+}
+
+# llama_gen_next overwrites the context's logits on each non-terminal step.
+# Keep one copy and defer both softmaxes and sorts until an actual EOG.
+.trace_step <- function(trace, model, ctx, st, step) {
+    logits <- llama_get_logits_ith(ctx, -1L)
+    chunk <- llama_gen_next(st)
+    id <- .Call("r_llama_last_token", st, PACKAGE = "llamaR")
+    if (!is.null(chunk)) {
+        .trace_record(trace, step, id, logits)
+    } else if (id >= 0L && llama_vocab_is_eog(model, id)) {
+        .trace_record(trace, step, id, logits, llama_vocab_get_text(model, id))
+    }
     chunk
 }

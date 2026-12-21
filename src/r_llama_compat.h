@@ -7,7 +7,7 @@
 
 #include <stdint.h>
 #include <R.h>
-#include <r_ggml_log.h>
+#include "r_llama_log.h"
 
 // Pull in the C++ standard headers that call std::fflush / std::fprintf
 // internally (libc++'s <fstream> flushes via std::fflush in basic_filebuf::sync)
@@ -39,16 +39,16 @@ static FILE *const r_llama_dummy_stream_ = (FILE*)(void*)(intptr_t)1;
 #define stderr r_llama_dummy_stream_
 #define stdout r_llama_dummy_stream_
 
-// Only the shared sink in ggmlR may print to the R console. Preserve
+// Only the log adapter may print to the R console. Preserve
 // ordinary file output, including the optional common_log file.
 #define fprintf(stream, ...) \
-    ((stream == r_llama_dummy_stream_) ? r_ggml_fprintf(NULL, __VA_ARGS__) : fprintf(stream, __VA_ARGS__))
+    ((stream == r_llama_dummy_stream_) ? llamar_log_write(1, __VA_ARGS__) : fprintf(stream, __VA_ARGS__))
 
 #define fputs(str, stream) \
-    ((stream == r_llama_dummy_stream_) ? r_ggml_fputs(str, NULL) : fputs(str, stream))
+    ((stream == r_llama_dummy_stream_) ? llamar_log_write(1, "%s", str) : fputs(str, stream))
 
 #undef printf
-#define printf(...) r_ggml_printf(__VA_ARGS__)
+#define printf(...) llamar_log_write(0, __VA_ARGS__)
 
 // Never pass the console sentinel to libc.
 #define fflush(stream) \

@@ -131,10 +131,10 @@ private:
 public:
     void add(enum ggml_log_level level, const char * fmt, va_list args) {
         if (!running.load()) return;
-        // ggmlR owns the only console queue. Never wait for a log worker.
+        // The adapter selects the shared or local console queue.
         if (!file && !prefix.load()) {
             if (level != GGML_LOG_LEVEL_DEBUG || common_log_verbosity_thold >= LOG_DEFAULT_DEBUG)
-                r_ggml_vfprintf(nullptr, fmt, args);
+                llamar_log_vwrite(1, fmt, args);
             return;
         }
         common_log_entry entry{};
@@ -273,7 +273,7 @@ void common_log_set_timestamps(struct common_log * log, bool timestamps) {
 }
 
 void common_log_flush(struct common_log *) {
-    r_ggml_flush_log();
+    llamar_log_flush();
 }
 
 static int common_get_verbosity(enum ggml_log_level level) {
