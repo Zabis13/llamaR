@@ -13,7 +13,9 @@ llama_new_context(
   n_ubatch = 512L,
   n_seq_max = 1L,
   flash_attn = "auto",
-  embedding = FALSE
+  embedding = FALSE,
+  type_k = "f16",
+  type_v = "f16"
 )
 }
 \arguments{
@@ -46,6 +48,10 @@ does not by itself enlarge the context — also size \code{n_ctx} accordingly.}
 This enables embedding output and disables causal attention, suitable for
 embedding models (e.g. nomic-embed, bge). When \code{TRUE},
 \code{\link{llama_embed_batch}} uses efficient pooled batch decode.}
+
+\item{type_k, type_v}{Key and value cache types, each one of \code{"f16"}
+(default), \code{"q8_0"} or \code{"q4_0"}, case-insensitive. Quantized
+values require Flash Attention, including when selected automatically.}
 }
 \value{
 An external pointer (class \code{externalptr}) wrapping the inference

@@ -8,6 +8,7 @@ The package supports GPU acceleration via Vulkan, and automatically falls back t
 
 - Load and unload models in GGUF format (`llama_load_model`, `llama_free_model`)
 - Create and free contexts (`llama_new_context`, `llama_free_context`)
+- [Configure the KV cache](#kv-cache-precision) to reduce memory use and check retrieval accuracy on long prompts
 - Tokenization, detokenization and text generation (`llama_tokenize`, `llama_detokenize`, `llama_generate`)
 - Streaming (token-by-token) generation (`llama_gen_begin`, `llama_gen_next`, `llama_gen_end`)
 - OpenAI-compatible HTTP server for local models (`llama_serve_openai`) — connect OpenCode, ellmer, the `openai` SDK, etc.
@@ -267,15 +268,26 @@ Claude Code in one step:
 ```bash
 SCRIPT=$(Rscript -e "cat(system.file('examples/claude_code_launcher.sh', package='llamaR'))")
 
-N_CTX=32768 N_GPU_LAYERS=-1 \
+N_CTX=32000 N_GPU_LAYERS=-1 \
   bash "$SCRIPT" \
   /home/user/llm_models/Qwen3.5-9B-UD-Q6_K_XL.gguf 11435
 ```
 
-The example shows the launcher defaults. `N_GPU_LAYERS=-1` requests all layers
-on the GPU. Before loading weights, the server checks available VRAM and
+The launcher defaults to 32,000 tokens. Calling `llama_serve_anthropic()`
+directly defaults to 32,768. `N_GPU_LAYERS=-1` requests all layers on
+the GPU. Before loading weights, the server checks available VRAM and
 reports any shortfall. If memory is tight, reduce the context size (e.g.
 `N_CTX=16384`) or offload fewer layers (e.g. `N_GPU_LAYERS=20`).
+
+The launcher defaults to `CTK=f16 CTV=f16 FA=auto`. To try a smaller
+[KV cache](#kv-cache-precision), set the key and value types explicitly.
+
+```bash
+CTK=q8_0 CTV=q8_0 FA=on bash "$SCRIPT" /path/to/model.gguf
+```
+
+The launcher stops its own server process group when Claude Code exits,
+you press Ctrl-C, or the terminal sends a hangup signal.
 
 > **Multi-GPU note:** on a host with several GPUs the model is split across all
 > of them by default (`split_mode = "layer"`), which can hang on the Vulkan
@@ -302,6 +314,69 @@ cat(result)
 llama_free_context(ctx)
 llama_free_model(model)
 ```
+
+### KV cache precision
+
+In llamaR 0.2.8, `llama_new_context()` and `llama_serve_anthropic()` let you
+choose the precision of cached attention keys and values independently.
+The GGUF model weights stay unchanged.
+
+| R argument | Launcher variable | Default | Choices |
+|---|---|---|---|
+| `type_k` | `CTK` | `"f16"` | `"f16"`, `"q8_0"`, `"q4_0"` |
+| `type_v` | `CTV` | `"f16"` | `"f16"`, `"q8_0"`, `"q4_0"` |
+| `flash_attn` | `FA` | `"auto"` | `"auto"`, `"on"`, `"off"` |
+
+Quantized values require Flash Attention. Use `flash_attn = "on"` on a
+supported backend. Tensor parallelism requires F16 for both keys and values.
+The Anthropic server uses the text model's cache settings in its VRAM estimate.
+The separate vision context keeps its defaults.
+
+```r
+model <- llama_load_model("path/to/model.gguf")
+ctx <- llama_new_context(model, n_ctx = 32000L, type_k = "q8_0",
+                         type_v = "q8_0", flash_attn = "on")
+llama_context_flash_attn(ctx)$enabled
+llama_free_context(ctx)
+llama_free_model(model)
+```
+
+When creating consecutive contexts on one Linux GPU, you can call
+`llama_free_context(ctx, wait_vram = TRUE)` to wait for the driver to
+reclaim memory. It checks DRM counters every 50 ms for up to 5 seconds,
+allowing a 32 MiB gap from the original free VRAM. A timeout or unavailable
+counters trigger a warning. The default call returns immediately.
+
+#### Long-context retrieval check
+
+For tasks that depend on exact file paths or code snippets, start with F16.
+In a Vulkan (RADV) test, Q8_0 saved 1.37 GiB of KV memory on
+`Qwen3-Coder-30B-A3B-Instruct-UD-IQ3_XXS.gguf` but returned fewer correct
+key-value pairs. Both prompts requested the same 60 keys from different
+numbers of records. Each run used a 32,000-token context, Flash Attention
+and temperature zero.
+
+| K / V | KV buffer (MiB) | 11,188 input tokens | 21,988 input tokens |
+|---|---:|---:|---:|
+| F16 / F16 | 3,000.00 | 60/60 | 59/60 |
+| Q8_0 / Q8_0 | 1,593.75 | 41/60 | 11/60 |
+| F16 / Q8_0 | 2,296.88 | 60/60 | 11/60 |
+| Q8_0 / F16 | 2,296.88 | 60/60 | 11/60 |
+
+Both F16 runs produced identical tokens at each length. These results apply
+to this model, backend and task. To repeat the check on a GPU from the
+repository root with llamaR installed, set `MODEL` to the GGUF path.
+
+```bash
+MODEL=/path/to/Qwen3-Coder-30B-A3B-Instruct-UD-IQ3_XXS.gguf
+for rows in 900 1800; do
+  KV_SHARED=1 KV_QUALITY=sample KV_MIXED=1 KV_SAMPLE_ROWS="$rows" \
+    Rscript inst/examples/check_kv_cache.R "$MODEL"
+done
+```
+
+The script prints a summary and saves the prompt, token IDs, replies and
+per-key CSV files under `~/.local/state/llamaR/`.
 
 ## Vignettes
 

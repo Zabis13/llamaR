@@ -163,6 +163,7 @@ test_that("the server counts the full rendered XML history and keeps it private"
     # Use a deterministic byte tokenizer. Only prompt preparation runs.
     local_mocked_bindings(
         llama_load_model = function(...) NULL, llama_new_context = function(...) NULL,
+        llama_context_flash_attn = function(ctx) list(enabled = FALSE, type_name = "disabled"),
         llama_n_ctx = function(...) 4096L, llama_n_batch = function(...) 512L,
         llama_chat_build = function(model, messages, tools, tool_choice, enable_thinking)
             build_history_template(22L, messages, tools, enable_thinking),

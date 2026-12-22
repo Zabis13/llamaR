@@ -360,8 +360,38 @@ static void llamar_model_params_from_sexp(struct llama_model_params & mparams,
     }
 }
 
+static ggml_type llamar_cache_type(SEXP value) {
+    const char * name = CHAR(STRING_ELT(value, 0));
+    if (strcmp(name, "f16")  == 0) return GGML_TYPE_F16;
+    if (strcmp(name, "q8_0") == 0) return GGML_TYPE_Q8_0;
+    if (strcmp(name, "q4_0") == 0) return GGML_TYPE_Q4_0;
+    llamar_error("llamaR: unsupported KV cache type '%s'", name);
+}
+
+static llama_context_params llamar_context_params(SEXP flash, SEXP type_k, SEXP type_v) {
+    auto cp = llama_context_default_params();
+    cp.flash_attn_type = (enum llama_flash_attn_type) INTEGER(flash)[0];
+    cp.type_k = llamar_cache_type(type_k);
+    cp.type_v = llamar_cache_type(type_v);
+    cp.kv_unified = false;
+    cp.swa_full = false;
+    return cp;
+}
+
+static llama_context * llamar_init_context(llama_model * model, llama_context_params cp, const char * action) {
+    auto * ctx = llama_init_from_model(model, cp);
+    if (!ctx) {
+        llamar_error("llamaR: failed to %s context.%s", action, ggml_is_quantized(cp.type_v)
+            ? " Quantized type_v requires Flash Attention and a compatible backend." : "");
+    }
+    return ctx;
+}
+
 // Plan the server graph with dummy buffers. Rows follow llama_backend_devices().
-extern "C" SEXP r_llama_vram_plan(SEXP path, SEXP layers, SEXP split, SEXP n_ctx, SEXP ubatch) {
+// The engine sizes GGML blocks only for layers with a KV cache and accounts
+// for the hybrid model's recurrent state separately.
+extern "C" SEXP r_llama_vram_plan(SEXP path, SEXP layers, SEXP split, SEXP n_ctx, SEXP ubatch,
+                                  SEXP flash, SEXP type_k, SEXP type_v) {
     LLAMAR_ENTRYPOINT_BEGIN
     ensure_backend_init();
     const int n = (int) ggml_backend_dev_count();
@@ -375,15 +405,11 @@ extern "C" SEXP r_llama_vram_plan(SEXP path, SEXP layers, SEXP split, SEXP n_ctx
     mp.use_mmap = false;
     llama_model_ptr model(llama_model_load_from_file(CHAR(STRING_ELT(path, 0)), mp));
     if (!model) llamar_error("VRAM check: failed to read model metadata");
-    auto cp = llama_context_default_params();
+    auto cp = llamar_context_params(flash, type_k, type_v);
     cp.n_ctx = INTEGER(n_ctx)[0];
     cp.n_batch = 2048;
     cp.n_ubatch = INTEGER(ubatch)[0];
-    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-    cp.kv_unified = false;
-    cp.swa_full = false;
-    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
-    if (!ctx) llamar_error("VRAM check: failed to plan the context");
+    llama_context_ptr ctx(llamar_init_context(model.get(), cp, "plan"));
     for (const auto & [buft, bytes] : llama_get_memory_breakdown(ctx.get())) {
         if (ggml_backend_buft_is_host(buft) || !bytes.total()) continue;
         auto dev = ggml_backend_buft_get_device(buft);
@@ -574,28 +600,24 @@ extern "C" SEXP r_llama_new_context(SEXP r_model, SEXP r_n_ctx,
                                     SEXP r_n_threads, SEXP r_n_threads_batch,
                                     SEXP r_n_batch, SEXP r_n_ubatch,
                                     SEXP r_n_seq_max,
-                                    SEXP r_flash_attn, SEXP r_embedding) {
-    llama_model * model = llamar_model_arg(r_model);
+                                    SEXP r_flash_attn, SEXP r_embedding,
+                                    SEXP r_type_k, SEXP r_type_v) {
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_model * model = llamar_model_arg_throw(r_model);
 
     bool embedding = LOGICAL(r_embedding)[0];
 
-    struct llama_context_params cparams = llama_context_default_params();
+    auto cparams = llamar_context_params(r_flash_attn, r_type_k, r_type_v);
     cparams.n_ctx            = (uint32_t) INTEGER(r_n_ctx)[0];
     cparams.n_threads        = INTEGER(r_n_threads)[0];
     cparams.n_threads_batch  = INTEGER(r_n_threads_batch)[0];
     cparams.n_batch          = (uint32_t) INTEGER(r_n_batch)[0];
     cparams.n_ubatch         = (uint32_t) INTEGER(r_n_ubatch)[0];
     cparams.n_seq_max        = (uint32_t) INTEGER(r_n_seq_max)[0];
-    cparams.flash_attn_type  = (enum llama_flash_attn_type) INTEGER(r_flash_attn)[0];
     cparams.embeddings       = embedding;
-    cparams.kv_unified       = false; // match llama-bench / upstream default
-    cparams.swa_full         = false; // match llama-bench
     cparams.no_perf          = false; // enable llama_perf_context() counters
 
-    llama_context * ctx = llama_init_from_model(model, cparams);
-    if (!ctx) {
-        Rf_error("llamaR: failed to create context");
-    }
+    llama_context * ctx = llamar_init_context(model, cparams, "create");
 
     if (embedding) {
         llama_set_causal_attn(ctx, false);
@@ -607,6 +629,7 @@ extern "C" SEXP r_llama_new_context(SEXP r_model, SEXP r_n_ctx,
     R_RegisterCFinalizer(result, context_finalizer);
     UNPROTECT(2);
     return result;
+    LLAMAR_ENTRYPOINT_END
 }
 
 // Helper: check if context was created in embedding mode
@@ -3853,7 +3876,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"r_llama_time_us",               (DL_FUNC) &r_llama_time_us,               0},
     {"r_llama_numa_init",             (DL_FUNC) &r_llama_numa_init,             1},
     {"r_llama_backend_devices",       (DL_FUNC) &r_llama_backend_devices,       0},
-    {"r_llama_vram_plan",             (DL_FUNC) &r_llama_vram_plan,             5},
+    {"r_llama_vram_plan",             (DL_FUNC) &r_llama_vram_plan,             8},
     {"r_llama_load_model",            (DL_FUNC) &r_llama_load_model,            6},
     {"r_llama_load_model_from_splits",(DL_FUNC) &r_llama_load_model_from_splits,6},
     {"r_llama_split_path",            (DL_FUNC) &r_llama_split_path,            3},
@@ -3899,7 +3922,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"r_llama_max_tensor_buft_overrides",
                                       (DL_FUNC) &r_llama_max_tensor_buft_overrides, 0},
     // Context
-    {"r_llama_new_context",           (DL_FUNC) &r_llama_new_context,           9},
+    {"r_llama_new_context",           (DL_FUNC) &r_llama_new_context,          11},
     {"r_llama_free_context",          (DL_FUNC) &r_llama_free_context,          1},
     {"r_llama_get_model",             (DL_FUNC) &r_llama_get_model,             1},
     {"r_llama_set_warmup",            (DL_FUNC) &r_llama_set_warmup,            2},

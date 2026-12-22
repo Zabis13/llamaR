@@ -317,43 +317,34 @@
     if (size == limits$window && ratio > limits$threshold) streak + 1L else 0L
 }
 
-# A Vulkan driver without memory-budget support can report the whole heap
-# as free. Cross-check Linux DRM counters when there is a single AMD card.
-.anthropic_drm_free <- function() {
-    paths <- Sys.glob("/sys/class/drm/card[0-9]*/device/mem_info_vram_total")
-    if (length(paths) != 1L) return(Inf)
-    counter <- function(path) as.numeric(readLines(path, n = 1L, warn = FALSE))
-    total <- counter(paths)
-    used <- counter(sub("_total$", "_used", paths))
-    if (length(total) != 1L || length(used) != 1L || !is.finite(total) ||
-        !is.finite(used) || total <= 0 || used < 0)
-        stop("VRAM check: invalid DRM counters.", call. = FALSE)
-    max(0, total - used)
+.anthropic_vram_plan <- function(path, args, size, ubatch, cache) {
+    size <- as.integer(size)
+    stopifnot(is.character(path), length(path) == 1L,
+              length(size) == 1L, !is.na(size), size >= 0L)
+    .Call("r_llama_vram_plan", path, args$n_gpu_layers, args$split_mode,
+          size, ubatch, cache$flash_attn, cache$type_k, cache$type_v, PACKAGE = "llamaR")
 }
 
 .anthropic_check_vram <- function(model_path, n_ctx, n_gpu_layers, split_mode,
-                                  vision_model_path, vision_n_ctx, mmproj_path) {
+                                  vision_model_path, vision_n_ctx, mmproj_path,
+                                  cache = llamar_cache_args()) {
     if (n_gpu_layers == 0L || !llama_supports_gpu()) return(invisible(NULL))
     args <- llamar_model_load_args(n_gpu_layers, NULL, split_mode)
     devices <- llama_backend_devices()
     gpu <- devices$type %in% c("gpu", "igpu")
-    plan <- function(path, size, ubatch) {
-        size <- as.integer(size)
-        stopifnot(is.character(path), length(path) == 1L,
-                  length(size) == 1L, !is.na(size), size >= 0L)
-        estimate <- .Call("r_llama_vram_plan", path, args$n_gpu_layers, args$split_mode,
-                          size, ubatch, PACKAGE = "llamaR")
+    plan <- function(path, size, ubatch, settings) {
+        estimate <- .anthropic_vram_plan(path, args, size, ubatch, settings)
         if (nrow(estimate) != nrow(devices) ||
             (any(gpu) && !any(estimate[gpu, 1L] > 0)))
             stop("VRAM check: no reliable GPU weight estimate.", call. = FALSE)
         estimate
     }
-    text <- plan(model_path, n_ctx, 256L)
+    text <- plan(model_path, n_ctx, 256L, cache)
     need <- text[, 1:3, drop = FALSE]
     available <- text[, 4L]
     projector <- 0
     if (!is.null(vision_model_path)) {
-        vision <- plan(vision_model_path, vision_n_ctx, 512L)
+        vision <- plan(vision_model_path, vision_n_ctx, 512L, llamar_cache_args())
         active <- rowSums(vision[, 1:3, drop = FALSE]) > 0
         available[active] <- vision[active, 4L]
         need <- need + vision[, 1:3, drop = FALSE]
@@ -362,7 +353,7 @@
     }
     if (sum(gpu) == 1L && startsWith(devices$name[gpu], "Vulkan") &&
         grepl("AMD|Radeon|RADV", devices$description[gpu], ignore.case = TRUE))
-        available[gpu] <- min(available[gpu], .anthropic_drm_free())
+        available[gpu] <- min(available[gpu], .llamar_drm_free())
 
     gib <- 1024^3
     reserve <- 256 * 1024^2  # 256 MiB per active GPU
@@ -448,6 +439,11 @@
 #' @param vision_debug If \code{TRUE}, log each vision caption to the server
 #'   console (not returned to the client). Default \code{FALSE}: the caption is
 #'   internal, the user sees only the text model's final answer.
+#' @param type_k,type_v Text model key and value cache types. Each accepts
+#'   \code{"f16"} (default), \code{"q8_0"} or \code{"q4_0"}, case-insensitive.
+#'   The separate vision context keeps its defaults.
+#' @param flash_attn Text model Flash Attention mode, one of \code{"auto"}
+#'   (default), \code{"on"} or \code{"off"}. Quantized values require Flash Attention.
 #' @param ... Reserved for future options.
 #'
 #' @return Invisibly \code{NULL}. Blocks serving until interrupted.
@@ -467,7 +463,11 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                                   max_tokens = 1024L, strip_thinking = TRUE,
                                   enable_thinking = FALSE,
                                   vision_model_path = NULL, mmproj_path = NULL,
-                                  vision_n_ctx = 8192L, vision_debug = FALSE, ...) {
+                                  vision_n_ctx = 8192L, vision_debug = FALSE,
+                                  type_k = "f16", type_v = "f16", flash_attn = "auto", ...) {
+    cache <- llamar_cache_args(type_k, type_v, flash_attn)
+    if (identical(split_mode, "tensor") && (cache$type_k != "f16" || cache$type_v != "f16"))
+        stop("split_mode='tensor' does not support quantized KV cache.", call. = FALSE)
     if (!requireNamespace("drogonR", quietly = TRUE)) {
         stop("llama_serve_anthropic() requires the 'drogonR' package: ",
              "install.packages('drogonR')", call. = FALSE)
@@ -497,11 +497,14 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
     model_id <- model_id %||% tools::file_path_sans_ext(basename(model_path))
 
     .anthropic_check_vram(model_path, n_ctx, n_gpu_layers, split_mode,
-                          vision_model_path, vision_n_ctx, mmproj_path)
+                          vision_model_path, vision_n_ctx, mmproj_path, cache)
     # Text model (primary): used for all non-image requests.
     model <- llama_load_model(model_path, n_gpu_layers = as.integer(n_gpu_layers),
                               split_mode = split_mode)
-    ctx   <- llama_new_context(model, n_ctx = as.integer(n_ctx), n_ubatch = 256L)
+    ctx   <- llama_new_context(model, n_ctx = as.integer(n_ctx), n_ubatch = 256L,
+                               type_k = type_k, type_v = type_v, flash_attn = flash_attn)
+    message(sprintf("Text KV cache K=%s V=%s, Flash Attention %s",
+                    cache$type_k, cache$type_v, llama_context_flash_attn(ctx)$type_name))
     ctx_size <- llama_n_ctx(ctx)  # one sequence per text context
     batch_size <- llama_n_batch(ctx)
     elapsed <- function() proc.time()[["elapsed"]]

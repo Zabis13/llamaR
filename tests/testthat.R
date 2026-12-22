@@ -17,6 +17,7 @@ heavy <- c(
   "serve-openai-e2e",       # llama_serve_openai SSE streaming, raw + via ellmer
   "lora-multi",             # LoRA multi-adapter apply/remove/clear + metadata
   "core-extra",             # generate_batch / memory_seq_add / embeddings_seq
+  "kv-cache-vram",          # Qwen3.5 GPU memory plan
   "state-seq",              # context + per-sequence state serialization
   "cvec-perf-sampler"       # control vectors / llama_perf_sampler
 )

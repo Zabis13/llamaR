@@ -1,3 +1,13 @@
+# llamaR 0.2.8
+
+* Added configurable KV cache quantization (F16, Q8_0, Q4_0)
+  and Flash Attention settings.
+* Improved VRAM estimation and added optional waiting for GPU
+  memory release between contexts.
+* Improved Claude Code launcher cleanup on session exit.
+
+---
+
 # llamaR 0.2.7
 
 ## New features

@@ -190,6 +190,7 @@ test_that("Anthropic sends a single safe reply for truncated XML in JSON and SSE
         .anthropic_limits = function() list(trace_tokens = 0L, trace = 0L,
             window = 200L, cap = 10L, timeout = 60, penalty = 1),
         llama_load_model = function(...) NULL, llama_new_context = function(...) NULL,
+        llama_context_flash_attn = function(ctx) list(enabled = FALSE, type_name = "disabled"),
         llama_n_ctx = function(...) 4096L, llama_n_batch = function(...) 512L,
         llama_chat_build = function(...) list(prompt = "prompt", grammar = "",
                                                format = 22L, parser = history$parser),

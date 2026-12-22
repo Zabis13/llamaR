@@ -19,6 +19,9 @@ llama_serve_anthropic(
   mmproj_path = NULL,
   vision_n_ctx = 8192L,
   vision_debug = FALSE,
+  type_k = "f16",
+  type_v = "f16",
+  flash_attn = "auto",
   ...
 )
 }
@@ -86,6 +89,13 @@ small KV cache keeps both models within VRAM.}
 \item{vision_debug}{If \code{TRUE}, log each vision caption to the server
 console (not returned to the client). Default \code{FALSE}: the caption is
 internal, the user sees only the text model's final answer.}
+
+\item{type_k, type_v}{Text model key and value cache types. Each accepts
+\code{"f16"} (default), \code{"q8_0"} or \code{"q4_0"}, case-insensitive.
+The separate vision context keeps its defaults.}
+
+\item{flash_attn}{Text model Flash Attention mode, one of \code{"auto"}
+(default), \code{"on"} or \code{"off"}. Quantized values require Flash Attention.}
 
 \item{...}{Reserved for future options.}
 }

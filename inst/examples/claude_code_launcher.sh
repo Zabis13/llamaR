@@ -5,7 +5,7 @@
 #
 # Starts llama_serve_anthropic() in the background, waits until it answers,
 # then runs `claude` with ANTHROPIC_BASE_URL/ANTHROPIC_API_KEY pointed at it.
-# When claude exits (or you Ctrl-C), the server is stopped automatically.
+# Stop this session's server on Claude exit, Ctrl-C or terminal hangup.
 #
 # By default this loads BOTH models so one Claude Code session handles text and
 # images: Qwen3.5-9B for chat/tools, Qwen2-VL-2B (+mmproj) for screenshots. The
@@ -16,6 +16,7 @@
 #   bash claude_code_launcher.sh                  # text (Qwen3.5) + vision (Qwen2-VL)
 #   VISION_MODEL= MMPROJ= bash claude_code_launcher.sh   # text-only (no vision)
 #   bash claude_code_launcher.sh /models/other.gguf 11435  # different text model
+#   CTK=q8_0 CTV=q8_0 FA=on bash claude_code_launcher.sh /models/Qwen3-Coder-30B-A3B-Instruct-UD-IQ3_XXS.gguf
 #   LLAMAR_TRACE_TOKENS=862 bash claude_code_launcher.sh /models/other.gguf
 #   LLAMAR_TRACE_REQUEST=23 bash claude_code_launcher.sh /models/other.gguf
 # TRACE_REQUEST captures one queue ticket without changing sampling. Private
@@ -30,7 +31,14 @@ set -u
 MODEL="/mnt/Data2/DS_projects/llm_models/Qwen3.5-9B-UD-Q6_K_XL.gguf"
 PORT="11435"
 # Use a 32k context by default. The server checks VRAM before loading weights.
-N_CTX="${N_CTX:-70000}"
+N_CTX="${N_CTX:-32000}"
+# Text KV cache types: f16, q8_0, q4_0. Quantized V requires Flash Attention.
+CTK="${CTK:-f16}"
+CTV="${CTV:-f16}"
+FA="${FA:-auto}"
+if [[ "${CTK,,}" != f16 || "${CTV,,}" != f16 ]]; then
+  echo "Warning: quantized KV cache (K=$CTK V=$CTV) may reduce exact recall in long conversations. Use CTK=f16 CTV=f16 for the baseline." >&2
+fi
 # GPU layers include the output layer. -1 offloads all available layers.
 N_GPU_LAYERS="${N_GPU_LAYERS:--1}"
 if [[ ! "$N_GPU_LAYERS" =~ ^(-1|[0-9]+)$ ]]; then
@@ -107,9 +115,6 @@ LOG="$(mktemp -- "$LOG_DIR/anthropic_${PORT}.XXXXXXXX.log")" || exit 1
 echo ">> starting llamaR Anthropic server"
 echo "   model: $(basename "$MODEL")"
 echo "   port:  $PORT   n_ctx: $N_CTX   n_gpu_layers: $N_GPU_LAYERS   split_mode: $SPLIT_MODE   log: $LOG"
-# Run the server in its own process group (setsid) so we can signal the whole
-# group on cleanup. Rscript forks an inner `exec/R` that actually listens; killing
-# only the Rscript wrapper would orphan it, so we target the group instead.
 VISION_ARG=""
 if [ -n "$VISION_MODEL" ] && [ -n "$MMPROJ" ]; then
   if [ -f "$VISION_MODEL" ] && [ -f "$MMPROJ" ]; then
@@ -119,28 +124,51 @@ if [ -n "$VISION_MODEL" ] && [ -n "$MMPROJ" ]; then
     echo "   vision: SKIPPED (model or mmproj file missing)" >&2
   fi
 fi
-setsid Rscript -e "invisible(loadNamespace('llamaR'))
-if (!is.loaded('r_llama_vram_plan', PACKAGE='llamaR')) stop('Reinstall llamaR with VRAM preflight before starting the server.')
-llamaR::llama_serve_anthropic('$MODEL', port=${PORT}L, n_ctx=${N_CTX}L, n_gpu_layers=${N_GPU_LAYERS}L, split_mode='$SPLIT_MODE'${VISION_ARG})" >"$LOG" 2>&1 &
-SRV_PID=$!
 
-cleanup() {
-  echo
-  echo ">> stopping server (pgid $SRV_PID)"
-  # SIGINT, not SIGTERM: serve_anthropic()'s serve loop runs inside
-  # tryCatch(interrupt=...), so SIGINT unwinds it cleanly (on.exit -> dr_stop()),
-  # while SIGTERM is ignored by R and would leave the process running. Send it to
-  # the whole group so the inner exec/R (the actual listener) gets it too. If the
-  # process is still alive after a grace period, KILL the group as a last resort.
-  kill -INT -- "-$SRV_PID" 2>/dev/null
-  for _ in 1 2 3 4 5; do
-    kill -0 "$SRV_PID" 2>/dev/null || break
-    sleep 1
-  done
-  kill -KILL -- "-$SRV_PID" 2>/dev/null
-  wait "$SRV_PID" 2>/dev/null
+# Only signal the private process group created for this launch. A server
+# stuck in dr_stop() can retain VRAM even after its socket has closed.
+stop_llamar_server() {
+  trap '' HUP INT TERM PIPE
+  trap - EXIT
+  [[ -n "${SRV_PID:-}" ]] || return 0
+  if kill -INT -- "-$SRV_PID" 2>/dev/null; then
+    printf '\n>> stopping server (pgid %s)\n' "$SRV_PID" 2>/dev/null
+    for _ in 1 2 3 4 5; do
+      kill -0 -- "-$SRV_PID" 2>/dev/null || break
+      sleep 1
+    done
+    if kill -0 -- "-$SRV_PID" 2>/dev/null; then
+      echo "Server still running after SIGINT, sending SIGKILL." >>"$LOG"
+      kill -KILL -- "-$SRV_PID" 2>/dev/null
+    fi
+  elif kill -0 "$SRV_PID" 2>/dev/null; then
+    # The terminal may close before setsid creates the process group.
+    kill -KILL "$SRV_PID" 2>/dev/null
+  fi
+  wait "$SRV_PID" 2>/dev/null || :
 }
-trap cleanup EXIT INT TERM
+
+# On Linux, also release the model if the launcher itself is killed without
+# getting a chance to run its EXIT trap. Keep setsid and R in the same PID.
+SERVER_CMD=(setsid)
+if command -v setpriv >/dev/null && setpriv --help | grep -q -- '--pdeathsig'; then
+  SERVER_CMD+=(setpriv --pdeathsig KILL)
+fi
+# Bash can start background jobs with SIGINT ignored.
+if env --help | grep -q -- '--default-signal'; then
+  SERVER_CMD+=(env --default-signal=INT)
+fi
+SRV_PID=""
+trap stop_llamar_server EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+CTK="$CTK" CTV="$CTV" FA="$FA" "${SERVER_CMD[@]}" Rscript -e "invisible(loadNamespace('llamaR'))
+if (!all(c('type_k','type_v','flash_attn') %in% names(formals(llamaR::llama_serve_anthropic))))
+    stop('Reinstall llamaR with KV cache options before starting the server.')
+llamaR::llama_serve_anthropic('$MODEL', port=${PORT}L, n_ctx=${N_CTX}L, n_gpu_layers=${N_GPU_LAYERS}L, split_mode='$SPLIT_MODE',
+    type_k=Sys.getenv('CTK'), type_v=Sys.getenv('CTV'), flash_attn=Sys.getenv('FA')${VISION_ARG})" >"$LOG" 2>&1 &
+SRV_PID=$!
 
 echo ">> waiting for server (up to ${TIMEOUT}s; first load is slow)..."
 ready=0

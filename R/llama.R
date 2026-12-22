@@ -429,6 +429,23 @@ llama_model_sampling_meta <- function(model) {
     out[!vapply(out, is.null, logical(1))]
 }
 
+# Use the same cache settings for the no-allocation plan and the live context.
+llamar_cache_args <- function(type_k = "f16", type_v = "f16", flash_attn = "auto") {
+    choice <- function(x, name, allowed) {
+        if (!is.character(x) || length(x) != 1L || !tolower(x) %in% allowed)
+            stop(name, " must be one of: ", paste(allowed, collapse = ", "), call. = FALSE)
+        tolower(x)
+    }
+    types <- c("f16", "q8_0", "q4_0")
+    k <- choice(type_k, "type_k", types)
+    v <- choice(type_v, "type_v", types)
+    fa <- choice(flash_attn, "flash_attn", c("auto", "on", "off"))
+    if (v != "f16" && fa == "off")
+        stop("Quantized type_v requires Flash Attention. Set flash_attn='on' or type_v='f16'.",
+             call. = FALSE)
+    list(type_k = k, type_v = v, flash_attn = switch(fa, auto = -1L, on = 1L, off = 0L))
+}
+
 #' Create an inference context
 #'
 #' @param model Model handle returned by [llama_load_model]
@@ -452,6 +469,9 @@ llama_model_sampling_meta <- function(model) {
 #'   This enables embedding output and disables causal attention, suitable for
 #'   embedding models (e.g. nomic-embed, bge). When \code{TRUE},
 #'   \code{\link{llama_embed_batch}} uses efficient pooled batch decode.
+#' @param type_k,type_v Key and value cache types, each one of \code{"f16"}
+#'   (default), \code{"q8_0"} or \code{"q4_0"}, case-insensitive. Quantized
+#'   values require Flash Attention, including when selected automatically.
 #' @return An external pointer (class \code{externalptr}) wrapping the inference
 #'   context. This handle is required by generation, tokenization, and embedding
 #'   functions. Freed automatically by the garbage collector or manually via
@@ -478,7 +498,8 @@ llama_new_context <- function(model, n_ctx = 2048L,
                               n_batch = 2048L, n_ubatch = 512L,
                               n_seq_max = 1L,
                               flash_attn = "auto",
-                              embedding = FALSE) {
+                              embedding = FALSE, type_k = "f16", type_v = "f16") {
+    cache <- llamar_cache_args(type_k, type_v, flash_attn)
     if (is.null(n_threads)) {
         n_threads <- if (llama_supports_gpu()) 2L else 4L
     }
@@ -486,26 +507,28 @@ llama_new_context <- function(model, n_ctx = 2048L,
         n_threads_batch <- n_threads
     }
 
-    flash_attn_int <- switch(flash_attn,
-        "auto" = -1L,
-        "on"   =  1L,
-        "off"  =  0L,
-        stop("flash_attn must be 'auto', 'on', or 'off'"))
-
-    .Call("r_llama_new_context", model,
+    baseline <- .llamar_vram_snapshot()
+    ctx <- .Call("r_llama_new_context", model,
           as.integer(n_ctx),
           as.integer(n_threads), as.integer(n_threads_batch),
           as.integer(n_batch), as.integer(n_ubatch),
           as.integer(n_seq_max),
-          flash_attn_int,
-          as.logical(embedding))
+          cache$flash_attn, as.logical(embedding), cache$type_k, cache$type_v)
+    if (is.finite(baseline)) attr(ctx, "vram_before") <- baseline
+    ctx
 }
 
 #' Free an inference context
 #'
 #' @param ctx Context handle returned by [llama_new_context]
-#' @return No return value, called for side effects. Releases the memory
-#'   associated with the inference context.
+#' @param wait_vram If \code{TRUE}, after release poll free VRAM every 50 ms
+#'   for up to 5 seconds, allowing 32 MiB below the pre-creation level.
+#'   Intended for consecutive contexts on a single Linux GPU with DRM counters.
+#'   The counters include other processes. Timeout or missing counters produce
+#'   a warning. The default \code{FALSE} releases the context immediately.
+#' @return Invisibly \code{NULL} by default. When waiting, an invisible list
+#'   with \code{status}, \code{elapsed} (seconds), and \code{before},
+#'   \code{free} and \code{target} (bytes of free VRAM).
 #' @export
 #' @examples
 #' \dontrun{
@@ -514,8 +537,16 @@ llama_new_context <- function(model, n_ctx = 2048L,
 #' # ... use context ...
 #' llama_free_context(ctx)
 #' }
-llama_free_context <- function(ctx) {
+llama_free_context <- function(ctx, wait_vram = FALSE) {
+    stopifnot(is.logical(wait_vram), length(wait_vram) == 1L, !is.na(wait_vram))
+    baseline <- attr(ctx, "vram_before", exact = TRUE)
+    if (wait_vram) before <- .llamar_vram_snapshot()
     .Call("r_llama_free_context", ctx)
+    if (!is.null(baseline)) attr(ctx, "vram_before") <- NULL
+    if (wait_vram) {
+        if (is.null(baseline)) baseline <- NA_real_
+        return(.llamar_wait_vram(baseline, before))
+    }
     invisible(NULL)
 }
 

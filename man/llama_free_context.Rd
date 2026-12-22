@@ -4,14 +4,21 @@
 \alias{llama_free_context}
 \title{Free an inference context}
 \usage{
-llama_free_context(ctx)
+llama_free_context(ctx, wait_vram = FALSE)
 }
 \arguments{
 \item{ctx}{Context handle returned by [llama_new_context]}
+
+\item{wait_vram}{If \code{TRUE}, after release poll free VRAM every 50 ms
+for up to 5 seconds, allowing 32 MiB below the pre-creation level.
+Intended for consecutive contexts on a single Linux GPU with DRM counters.
+The counters include other processes. Timeout or missing counters produce
+a warning. The default \code{FALSE} releases the context immediately.}
 }
 \value{
-No return value, called for side effects. Releases the memory
-  associated with the inference context.
+Invisibly \code{NULL} by default. When waiting, an invisible list
+  with \code{status}, \code{elapsed} (seconds), and \code{before},
+  \code{free} and \code{target} (bytes of free VRAM).
 }
 \description{
 Free an inference context
