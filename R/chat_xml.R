@@ -1,5 +1,5 @@
 # All names here have been checked against the request schema by the parser.
-.xml_parse_message <- function(issue, consecutive = 1L) {
+.xml_parse_message <- function(issue, consecutive = 1L, stop_reason = NULL) {
     reason <- switch(issue$code,
         incomplete = "Incomplete tool call",
         missing_close = "Missing closing tag",
@@ -11,7 +11,12 @@
     where <- c(issue$tool, issue$parameter)
     where <- where[nzchar(where)]
     if (length(where)) reason <- paste(reason, paste(where, collapse = "."))
-    cut <- issue$code %in% c("incomplete", "missing_close")
+    # Standalone parsing has no generation metadata. XML syntax alone
+    # cannot tell us whether the model exhausted its token budget.
+    cut <- identical(stop_reason, "max_tokens") &&
+        issue$code %in% c("incomplete", "missing_close")
+    if (!cut && identical(issue$code, "incomplete"))
+        reason <- paste0(reason, ". A function or parameter tag is missing or malformed")
     instruction <- if (consecutive >= 3L) {
         "Stop. Do not retry this call."
     } else if (cut) {
@@ -46,7 +51,7 @@
 .xml_finalizer <- function() {
     counts <- integer()
     function(parsed, session, token, emitted = "", log_event = function(fmt, ...)
-                 message(sprintf(fmt, ...))) {
+                 message(sprintf(fmt, ...)), stop_reason = NULL) {
         key <- paste0("session:", session)
         count <- if (key %in% names(counts)) counts[[key]] else 0L
         if (count > 0L) counts <<- counts[names(counts) != key]
@@ -62,7 +67,7 @@
         log_event("XML_PARSE_ERROR class=%s consecutive=%d token=%d",
                   issue$code, count, token)
         parsed$content <- paste0(emitted, if (nzchar(emitted)) "\n\n" else "",
-                                 .xml_parse_message(issue, count))
+                                 .xml_parse_message(issue, count, stop_reason))
         parsed
     }
 }

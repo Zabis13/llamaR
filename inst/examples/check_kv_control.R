@@ -1,5 +1,7 @@
 # Rscript inst/examples/check_kv_control.R model.gguf [kv-sample-directory]
 # KV_CPU=1 adds one upstream CPU run. KV_SERVER overrides the executable.
+# KV_CPU=1 KV_SAMPLE_ROWS=301 KV_N_CTX=8192 Rscript inst/examples/check_kv_control.R model.gguf
+# KV_SAMPLE_ROWS controls new samples only. KV_N_CTX sets capacity on every backend.
 # KV_SWEEP=1 runs the llamaR length series instead, without starting a server.
 # Use only synthetic sample reports. Each run writes to a new private directory.
 
@@ -18,10 +20,10 @@ sweep_records <- function(n) {
     sprintf("%04d = %05d", keys, (keys * 3571 + 31) %% 100000)
 }
 
-run_reference <- function(model, records, types, path) {
+run_reference <- function(model, records, types, path, n_ctx, sample_rows) {
     # Exit the worker before launching upstream. Never hold both models.
-    params <- list(types = types, model_path = model, n_ctx = 32000L,
-                   trace_dir = NULL, quality = "sample", sample_rows = 1800L,
+    params <- list(types = types, model_path = model, n_ctx = n_ctx,
+                   trace_dir = NULL, quality = "sample", sample_rows = sample_rows,
                    records = records, read_requests = read_requests, run_cache = run_cache,
                    report_memory = report_memory, run_prompt = run_prompt,
                    score_text = score_text, passage = NULL)
@@ -34,6 +36,8 @@ run_reference <- function(model, records, types, path) {
     for (i in seq_along(runs)) {
         lines <- runs[[i]]$context_log
         writeLines(lines, file.path(path, sprintf("%02d-context.log", i)))
+        if (!any(grepl(context_pattern(n_ctx), lines, perl = TRUE)))
+            stop("Cannot confirm llamaR n_ctx=", n_ctx, ". See ", path)
         kv <- grep("KV buffer size =", lines, fixed = TRUE, value = TRUE)
         if (!length(kv) || !all(grepl("Vulkan0 KV buffer size =", kv, fixed = TRUE)))
             stop("Cannot confirm llamaR KV placement on Vulkan0. See ", path)
@@ -44,13 +48,13 @@ run_reference <- function(model, records, types, path) {
     list(samples = lapply(runs, function(x) x$prompts$sample), stats = stats)
 }
 
-run_sweep <- function(model, path) {
+run_sweep <- function(model, path, n_ctx) {
     # Qwen3-Coder uses 12 tokens per row and 388 for the wrapper and keys.
     # Always report the actual token count, including the chat template.
     rows <- lapply(c(301L, 634L, 968L, 1968L), function(n) {
         subdir <- file.path(path, as.character(n))
         if (!dir.create(subdir, mode = "0700")) stop("Cannot create ", subdir)
-        x <- run_reference(model, sweep_records(n), c("f16", "f16", "q8_0"), subdir)
+        x <- run_reference(model, sweep_records(n), c("f16", "f16", "q8_0"), subdir, n_ctx, n)
         s <- x$samples
         data.frame(Rows = n, Prompt = length(s[[1]]$ids),
                    F16 = x$stats$Pairs[1], Repeat = x$stats$Pairs[2],
@@ -61,12 +65,14 @@ run_sweep <- function(model, path) {
     do.call(rbind, rows)
 }
 
-check_server_log <- function(log, cpu, log_path = NULL) {
+context_pattern <- function(n_ctx) sprintf("\\bn_ctx\\s*=\\s*%d\\b", n_ctx)
+
+check_server_log <- function(log, cpu, log_path = NULL, n_ctx = 32000L) {
     has <- function(pattern) any(grepl(pattern, log, perl = TRUE))
     missing <- c(
         if (!has("flash_attn\\s*=\\s*enabled")) "FA enabled",
         if (!has("K \\(q8_0\\):.*V \\(q8_0\\):")) "Q8_0 K/V",
-        if (!has("\\bn_ctx\\s*=\\s*32000\\b")) "n_ctx=32000"
+        if (!has(context_pattern(n_ctx))) paste0("n_ctx=", n_ctx)
     )
     if (cpu) {
         if (!has("\\bCPU\\s+KV buffer size") || has("offloaded [1-9][0-9]*/"))
@@ -81,9 +87,12 @@ check_server_log <- function(log, cpu, log_path = NULL) {
              if (!is.null(log_path)) paste0(" See ", log_path), call. = FALSE)
 }
 
-completion_body <- function(ids) {
+completion_body <- function(ids, n_ctx = 32000L) {
     # Native /completion accepts an integer array. No second template or BOS.
-    list(prompt = as.integer(ids), n_predict = 1024L, seed = 42L, temperature = 0,
+    # Match the generation budget in check_kv_cache.R's run_prompt().
+    limit <- min(1024L, n_ctx - length(ids) - 8L)
+    if (limit < 1L) stop("Prompt does not fit in the context.")
+    list(prompt = as.integer(ids), n_predict = limit, seed = 42L, temperature = 0,
          repeat_penalty = 1, stream = FALSE, cache_prompt = FALSE, return_tokens = TRUE)
 }
 
@@ -97,14 +106,14 @@ check_completion <- function(answer, ids) {
     list(text = answer$content, tokens = as.integer(answer$tokens))
 }
 
-upstream <- function(exe, model, ids, prefix, cpu) {
+upstream <- function(exe, model, ids, prefix, cpu, n_ctx) {
     log_path <- paste0(prefix, ".log")
     backend <- if (cpu) c("--device", "none", "-ngl", "0", "--no-kv-offload", "--no-op-offload") else
         c("--device", "Vulkan0", "-ngl", "999", "-t", "2", "-tb", "2")
     # b9245 only prints llama.cpp context and offload details at trace level.
     args <- c("-m", model, "--host", "127.0.0.1", "--port", "0", "--no-webui", "-lv", "4",
               "--log-colors", "off", "--fit", "off", "--cache-ram", "0",
-              "--no-context-shift", "--no-kv-unified", "-np", "1", "-c", "32000",
+              "--no-context-shift", "--no-kv-unified", "-np", "1", "-c", as.character(n_ctx),
               "-b", "2048", "-ub", "256", "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on",
               backend)
     lib <- c(dirname(exe), Sys.getenv("LD_LIBRARY_PATH"))
@@ -127,9 +136,9 @@ upstream <- function(exe, model, ids, prefix, cpu) {
         if (length(ready)) break
         Sys.sleep(0.1)
     }
-    check_server_log(log, cpu, log_path)
+    check_server_log(log, cpu, log_path, n_ctx)
     url <- regmatches(ready, regexpr("http://127\\.0\\.0\\.1:[0-9]+", ready))[1L]
-    payload <- jsonlite::toJSON(completion_body(ids), auto_unbox = TRUE)
+    payload <- jsonlite::toJSON(completion_body(ids, n_ctx), auto_unbox = TRUE)
     handle <- curl::new_handle(postfields = as.character(payload), proxy = "", timeout = 3600L)
     curl::handle_setheaders(handle, "Content-Type" = "application/json")
     response <- curl::curl_fetch_memory(paste0(url, "/completion"), handle)
@@ -160,7 +169,7 @@ compare_saved <- function(folder, samples) {
     }
 }
 
-run_control <- function(model, folder, path, cpu) {
+run_control <- function(model, folder, path, cpu, n_ctx, sample_rows) {
     exe <- normalizePath(Sys.getenv("KV_SERVER", "/mnt/Data2/DS_projects/llama-b9245/llama-server"),
                          mustWork = TRUE)
     if (file.access(exe, 1L) != 0L) stop("Not executable: ", exe)
@@ -173,7 +182,7 @@ run_control <- function(model, folder, path, cpu) {
             !identical(readLines(file.path(folder, "expected.txt")), expected))
             stop("Expected a synthetic sample report with the same 60 keys.")
     }
-    x <- run_reference(model, records, c("f16", "q8_0"), path)
+    x <- run_reference(model, records, c("f16", "q8_0"), path, n_ctx, sample_rows)
     if (!is.null(folder)) compare_saved(folder, x$samples)
     ref <- x$samples[[2L]]
     cat("Prompt =", length(ref$ids), "tokens |", exe, "\n")
@@ -183,7 +192,7 @@ run_control <- function(model, folder, path, cpu) {
                        SameQ8Text = c(identical(x$samples[[1]]$text, ref$text), TRUE))
     for (device in c("Vulkan", if (cpu) "CPU")) {
         prefix <- file.path(path, paste0("server-", device))
-        result <- upstream(exe, model, ref$ids, prefix, device == "CPU")
+        result <- upstream(exe, model, ref$ids, prefix, device == "CPU", n_ctx)
         result$expected <- ref$expected
         result$records <- ref$records
         audit <- sample_audit(result)$audit
@@ -202,14 +211,21 @@ control_main <- function() {
     args <- commandArgs(trailingOnly = TRUE)
     sweep <- count_option("KV_SWEEP", "0", 0L, 1L) == 1L
     cpu <- count_option("KV_CPU", "0", 0L, 1L) == 1L
+    n_ctx <- count_option("KV_N_CTX", "32000", 1L, .Machine$integer.max)
+    sample_rows <- count_option("KV_SAMPLE_ROWS", "1800", 60L, 1800L)
     if (!length(args) || !nzchar(args[1L]) || length(args) > 2L)
         stop("Pass the GGUF path and optionally a saved sample directory.")
     if (sweep && (cpu || length(args) > 1L)) stop("Run KV_SWEEP separately from replay and CPU.")
+    if ((sweep || length(args) > 1L) && nzchar(Sys.getenv("KV_SAMPLE_ROWS")))
+        stop("KV_SAMPLE_ROWS cannot change a saved sample or the fixed KV_SWEEP series.")
     model <- normalizePath(args[1L], mustWork = TRUE)
     folder <- if (length(args) == 2L) normalizePath(args[2L], mustWork = TRUE)
     path <- sample_directory("kv-control-")
-    cat(basename(model), "| n_ctx=32000 | FA=on | temp=0 | 60 keys\n", path, "\n")
-    rows <- if (sweep) run_sweep(model, path) else run_control(model, folder, path, cpu)
+    source_rows <- if (sweep) "sweep" else if (!is.null(folder)) "replay" else sample_rows
+    cat(sprintf("%s | n_ctx=%d | rows=%s | FA=on | temp=0 | 60 keys\n",
+                basename(model), n_ctx, source_rows), path, "\n")
+    rows <- if (sweep) run_sweep(model, path, n_ctx) else
+        run_control(model, folder, path, cpu, n_ctx, sample_rows)
     utils::write.csv(rows, file.path(path, "summary.csv"), row.names = FALSE)
     print(rows, row.names = FALSE, width = 140)
 }

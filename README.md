@@ -279,11 +279,11 @@ the GPU. Before loading weights, the server checks available VRAM and
 reports any shortfall. If memory is tight, reduce the context size (e.g.
 `N_CTX=16384`) or offload fewer layers (e.g. `N_GPU_LAYERS=20`).
 
-The launcher defaults to `CTK=f16 CTV=f16 FA=auto`. To try a smaller
-[KV cache](#kv-cache-precision), set the key and value types explicitly.
+The launcher defaults to `CTK=q8_0 CTV=q8_0 FA=auto`. To restore the
+F16 [KV cache](#kv-cache-precision), set both types explicitly.
 
 ```bash
-CTK=q8_0 CTV=q8_0 FA=on bash "$SCRIPT" /path/to/model.gguf
+CTK=f16 CTV=f16 bash "$SCRIPT" /path/to/model.gguf
 ```
 
 The launcher stops its own server process group when Claude Code exits,
@@ -321,14 +321,15 @@ In llamaR 0.2.8, `llama_new_context()` and `llama_serve_anthropic()` let you
 choose the precision of cached attention keys and values independently.
 The GGUF model weights stay unchanged.
 
-| R argument | Launcher variable | Default | Choices |
-|---|---|---|---|
-| `type_k` | `CTK` | `"f16"` | `"f16"`, `"q8_0"`, `"q4_0"` |
-| `type_v` | `CTV` | `"f16"` | `"f16"`, `"q8_0"`, `"q4_0"` |
-| `flash_attn` | `FA` | `"auto"` | `"auto"`, `"on"`, `"off"` |
+| R argument | R default | Claude Code variable | Launcher default | Choices |
+|---|---|---|---|---|
+| `type_k` | `"f16"` | `CTK` | `q8_0` | `"f16"`, `"q8_0"`, `"q4_0"` |
+| `type_v` | `"f16"` | `CTV` | `q8_0` | `"f16"`, `"q8_0"`, `"q4_0"` |
+| `flash_attn` | `"auto"` | `FA` | `auto` | `"auto"`, `"on"`, `"off"` |
 
 Quantized values require Flash Attention. Use `flash_attn = "on"` on a
 supported backend. Tensor parallelism requires F16 for both keys and values.
+With `SPLIT_MODE=tensor` or `FA=off`, the launcher defaults both types to F16.
 The Anthropic server uses the text model's cache settings in its VRAM estimate.
 The separate vision context keeps its defaults.
 
@@ -349,11 +350,10 @@ counters trigger a warning. The default call returns immediately.
 
 #### Long-context retrieval check
 
-For tasks that depend on exact file paths or code snippets, start with F16.
 In a Vulkan (RADV) test, Q8_0 saved 1.37 GiB of KV memory on
-`Qwen3-Coder-30B-A3B-Instruct-UD-IQ3_XXS.gguf` but returned fewer correct
-key-value pairs. Both prompts requested the same 60 keys from different
-numbers of records. Each run used a 32,000-token context, Flash Attention
+`Qwen3-Coder-30B-A3B-Instruct-UD-IQ3_XXS.gguf`. Both prompts requested
+the same 60 keys from different numbers of records. Each run used a
+32,000-token context, Flash Attention
 and temperature zero.
 
 | K / V | KV buffer (MiB) | 11,188 input tokens | 21,988 input tokens |
@@ -363,8 +363,13 @@ and temperature zero.
 | F16 / Q8_0 | 2,296.88 | 60/60 | 11/60 |
 | Q8_0 / F16 | 2,296.88 | 60/60 | 11/60 |
 
-Both F16 runs produced identical tokens at each length. These results apply
-to this model, backend and task. To repeat the check on a GPU from the
+In a control with the same 21,988 input tokens and `n_ctx = 24576`, F16
+scored 59/60 at `n_ubatch = 256` and 11/60 at 512, 128, 64 and 32.
+F16 at 32 and Q8_0 at 256 produced identical token sequences. An early
+error can change the rest of a generated answer, so these scores alone
+cannot isolate the effect of KV quantization.
+
+To repeat the original check on a GPU from the
 repository root with llamaR installed, set `MODEL` to the GGUF path.
 
 ```bash

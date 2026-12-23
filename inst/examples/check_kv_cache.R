@@ -14,6 +14,7 @@
 # KV_MIXED=1 runs F16 twice, Q8_0, F16/Q8_0 and Q8_0/F16 (K/V order).
 # KV_ONLY=f16/q8_0 selects one mixed pair. KV_SAMPLE_ROWS=900 shortens
 # the prompt while retaining all 60 requested records. KV_N_CTX sets capacity.
+# KV_N_UBATCH sets the physical microbatch size (default 256, n_batch stays 2048).
 # KV_PPL_FILE=/path/to/text.txt replaces the built-in UTF-8 passage.
 count_option <- function(name, default, low, high) {
     value <- suppressWarnings(as.numeric(Sys.getenv(name, default)))
@@ -21,6 +22,8 @@ count_option <- function(name, default, low, high) {
         stop(name, " must be an integer between ", low, " and ", high, ".")
     as.integer(value)
 }
+kv_ubatch <- function() count_option("KV_N_UBATCH", "256", 1L, 2048L)
+
 cache_types <- function() {
     only <- tolower(Sys.getenv("KV_ONLY"))
     if (nzchar(only)) {
@@ -154,13 +157,13 @@ score_text <- function(ctx, text) {
 }
 
 run_cache <- function(model, inputs, type, pair, n_ctx, synthetic, report_memory, wait_after,
-                      run_prompt, score_text, passage) {
+                      run_prompt, score_text, passage, n_ubatch) {
     verbose <- Sys.getenv("KV_VERBOSE") == "1"
     if (verbose) cat("\nCache:", type, " FA=on  temp=0\n")
     # Sum actual KV allocations, excluding recurrent and compute buffers.
     llama_set_verbosity(2L)
     log <- tryCatch(utils::capture.output({
-        ctx <- llama_new_context(model, n_ctx = n_ctx, n_ubatch = 256L, flash_attn = "on",
+        ctx <- llama_new_context(model, n_ctx = n_ctx, n_ubatch = n_ubatch, flash_attn = "on",
                                  type_k = pair[1L], type_v = pair[2L])
     }), finally = llama_set_verbosity(1L))
     on.exit(report_memory(paste(type, "context freed"), {
@@ -177,6 +180,9 @@ run_cache <- function(model, inputs, type, pair, n_ctx, synthetic, report_memory
     kv <- grep("KV buffer size =", log, fixed = TRUE, value = TRUE)
     kv_mib <- if (length(kv)) sum(as.numeric(sub(".*= *([0-9.]+) MiB.*", "\\1", kv))) else NA_real_
     report_memory(paste(type, "context created"))
+    actual <- llama_n_ubatch(ctx)
+    if (actual != n_ubatch)
+        stop("Requested n_ubatch=", n_ubatch, " but the context uses ", actual, ".")
     if (!llama_context_flash_attn(ctx)$enabled) stop("Flash Attention is disabled.")
     invisible(llama_generate(ctx, "Count from one to ten:", max_new_tokens = 2L, temp = 0))
     llama_synchronize(ctx)
@@ -256,7 +262,10 @@ run_prompt <- function(input, ctx, type, synthetic, report_memory, verbose) {
 # All GPU work, including planning, belongs to the worker. Only ordinary
 # R values cross the process boundary. The parent never loads llamaR.
 run_modes <- function(types, model_path, n_ctx, trace_dir, quality, sample_rows, read_requests, run_cache,
-                      report_memory, run_prompt, score_text, passage, records = NULL) {
+                      report_memory, run_prompt, score_text, passage, records = NULL, n_ubatch = 256L) {
+    # A profile can vary microbatch size between contexts on the same model.
+    if (length(n_ubatch) == 1L) n_ubatch <- rep(n_ubatch, length(types))
+    stopifnot(length(n_ubatch) == length(types))
     suppressPackageStartupMessages(library(llamaR))
     if (!"wait_vram" %in% names(formals(llama_free_context)))
         stop("Reinstall llamaR with wait_vram support before running this check.")
@@ -282,7 +291,7 @@ run_modes <- function(types, model_path, n_ctx, trace_dir, quality, sample_rows,
     lapply(seq_along(types), function(i)
         run_cache(model, inputs, types[i], pairs[[i]], n_ctx, is.null(trace_dir), report_memory,
                   wait_after = i < length(types), run_prompt = run_prompt,
-                  score_text = score_text, passage = passage))
+                  score_text = score_text, passage = passage, n_ubatch = n_ubatch[i]))
 }
 
 reference_text <- function() {
@@ -439,6 +448,7 @@ main <- function() {
     if (!nzchar(model_path)) stop("Empty model path. Set MODEL or pass the GGUF path.")
     model_path <- normalizePath(model_path, mustWork = TRUE)
     n_ctx <- count_option("KV_N_CTX", "32000", 1L, .Machine$integer.max)
+    n_ubatch <- kv_ubatch()
     sample_rows <- count_option("KV_SAMPLE_ROWS", "1800", 60L, 1800L)
     verbose <- identical(Sys.getenv("KV_VERBOSE"), "1")
     rounds <- count_option("KV_REPEATS", "1", 1L, .Machine$integer.max)
@@ -448,8 +458,10 @@ main <- function() {
         stop("Use the synthetic quality checks without a trace directory.")
     schedule <- rep(cache_types(), times = rounds)
     mode <- if (length(schedule) == 1L) "single" else if (Sys.getenv("KV_SHARED") == "1") "shared" else "isolated"
-    cat(basename(model_path), " | ", mode, " | n_ctx=", n_ctx, " | FA=on | temp=0\n", sep = "")
-    params <- list(model_path = model_path, n_ctx = n_ctx, quality = quality, sample_rows = sample_rows,
+    cat(basename(model_path), " | ", mode, " | n_ctx=", n_ctx, " | n_ubatch=", n_ubatch,
+        " | FA=on | temp=0\n", sep = "")
+    params <- list(model_path = model_path, n_ctx = n_ctx, n_ubatch = n_ubatch,
+                   quality = quality, sample_rows = sample_rows,
                    trace_dir = if (length(args) == 2L) args[2L] else NULL,
                    read_requests = read_requests, run_cache = run_cache, report_memory = report_memory,
                    run_prompt = run_prompt, score_text = score_text,

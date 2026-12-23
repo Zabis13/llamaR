@@ -1,7 +1,8 @@
 # llamaR 0.2.8
 
 * Added configurable KV cache quantization (F16, Q8_0, Q4_0)
-  and Flash Attention settings.
+  and Flash Attention settings. The Claude Code launcher defaults to Q8_0
+  for text keys and values. Set `CTK=f16 CTV=f16` to restore F16.
 * Improved VRAM estimation and added optional waiting for GPU
   memory release between contexts.
 * Improved Claude Code launcher cleanup on session exit.

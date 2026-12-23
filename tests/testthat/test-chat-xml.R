@@ -95,7 +95,8 @@ test_that("incomplete or invalid XML never yields an executable call or leaks va
         expect_match(result$content, "Retry the complete call")
     }
     expect_match(parse_call(bad$type_mismatch)$content, "Read.offset", fixed = TRUE)
-    expect_match(parse_call(bad$missing_close)$content, "smaller parts")
+    expect_match(parse_call(bad$missing_close)$content, "Missing closing tag")
+    expect_false(grepl("cut off|smaller parts", parse_call(bad$missing_close)$content))
     expect_identical(nrow(parse_call(paste(call, bad$missing_close))$tool_calls), 0L)
     expect_identical(xml_arguments(parse_call(sub("</tool_call>", "", call, fixed = TRUE))),
                      list(file_path = "private_value", offset = 17L))
@@ -144,6 +145,24 @@ test_that("Claude Code validates complete calls while incomplete calls stay priv
     expect_identical(nrow(broken$tool_calls), 0L)
 })
 
+test_that("XML syntax alone never implies token budget exhaustion", {
+    describe <- llamaR:::.xml_parse_message
+    issue <- list(code = "incomplete")
+    for (stop in list(NULL, "eos", "stop_sequence")) {
+        msg <- describe(issue, stop_reason = stop)
+        expect_match(msg, "function or parameter tag")
+        expect_false(grepl("cut off|smaller parts", msg))
+    }
+    capped <- describe(issue, stop_reason = "max_tokens")
+    expect_match(capped, "Output was cut off", fixed = TRUE)
+    expect_match(capped, "smaller parts")
+    for (stop in c("eos", "max_tokens")) {
+        third <- describe(issue, 3L, stop)
+        expect_match(third, "Stop. Do not retry this call.", fixed = TRUE)
+        expect_false(grepl("Retry the complete call", third))
+    }
+})
+
 test_that("XML failures are counted per session and reset on a successful turn", {
     finalize <- llamaR:::.xml_finalizer()
     session <- llamaR:::.xml_session(list(metadata = list(
@@ -168,7 +187,7 @@ test_that("XML failures are counted per session and reset on a successful turn",
     expect_false(any(grepl("private|first|second|Write|content", logs)))
 })
 
-test_that("Anthropic sends a single safe reply for truncated XML in JSON and SSE", {
+test_that("Anthropic distinguishes EOS from token limits for invalid XML in JSON and SSE", {
     skip_if_not_installed("drogonR")
     skip_if_not_installed("testthat", "3.2.0")
     handler <- NULL
@@ -204,10 +223,10 @@ test_that("Anthropic sends a single safe reply for truncated XML in JSON and SSE
         },
         llama_gen_end = function(...) "", .package = "llamaR")
     suppressMessages(llama_serve_anthropic(tempdir(), n_gpu_layers = 0L))
-    submit <- function(parts, stream, complete = FALSE) {
+    submit <- function(parts, stream, complete = FALSE, budget = length(parts)) {
         chunks <<- parts
         req <- handler(jsonlite::toJSON(list(messages = list(list(role = "user", content = "Hi")),
-            metadata = list(session_id = "private_session"), max_tokens = length(parts),
+            metadata = list(session_id = "private_session"), max_tokens = budget,
             stream = stream), auto_unbox = TRUE))
         wire <- ""
         for (i in 1:10) {
@@ -226,21 +245,32 @@ test_that("Anthropic sends a single safe reply for truncated XML in JSON and SSE
         missing <- "<tool_call><function=Write></function></tool_call>"
         validation <- jsonlite::parse_json(submit(missing, FALSE, TRUE), simplifyVector = FALSE)
         client_sse <- submit(missing, TRUE, TRUE)
+        eos <- jsonlite::parse_json(submit(broken, FALSE, budget = 5L), simplifyVector = FALSE)
+        eos_sse <- submit(c("Before\n", broken), TRUE, budget = 5L)
     }, type = "message")
-    expect_identical(starts, 5L)
+    expect_identical(starts, 7L)
     expect_identical(body$stop_reason, "max_tokens")
     expect_identical(body$content[[1]]$type, "text")
     expect_match(body$content[[1]]$text, "Write.content", fixed = TRUE)
+    expect_match(body$content[[1]]$text, "Output was cut off", fixed = TRUE)
     expect_match(sse, body$content[[1]]$text, fixed = TRUE)
     expect_match(sse, '"stop_reason":"max_tokens"', fixed = TRUE)
     expect_match(prefix, "Before")
     expect_match(prefix, "Stop. Do not retry", fixed = TRUE)
+    expect_identical(eos$stop_reason, "end_turn")
+    expect_match(eos$content[[1]]$text, "Missing closing tag")
+    expect_match(eos$content[[1]]$text, "Write.content", fixed = TRUE)
+    expect_false(grepl("cut off|smaller parts", eos$content[[1]]$text))
+    expect_match(eos_sse, "Before")
+    expect_match(eos_sse, eos$content[[1]]$text, fixed = TRUE)
+    expect_match(eos_sse, '"stop_reason":"end_turn"', fixed = TRUE)
+    expect_false(grepl("cut off|smaller parts", eos_sse))
     expect_identical(validation$stop_reason, "tool_use")
     expect_identical(validation$content[[1]]$type, "tool_use")
     expect_match(client_sse, '"type":"tool_use"', fixed = TRUE)
     expect_match(client_sse, '"partial_json":"{}"', fixed = TRUE)
     expect_equal(sum(grepl("XML_CLIENT_VALIDATION class=missing_required", logs)), 2L)
-    expect_equal(sum(grepl("XML_PARSE_ERROR", logs)), 3L)
+    expect_equal(sum(grepl("XML_PARSE_ERROR", logs)), 5L)
     expect_true(any(grepl("consecutive=3 token=2", logs)))
     expect_false(any(grepl("private", logs)))
 })

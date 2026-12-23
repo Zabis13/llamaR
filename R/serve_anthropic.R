@@ -713,7 +713,7 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
 
         # A guard can interrupt an incomplete tool call. Never execute it.
         # Keep the wire stop reason compatible with Anthropic clients.
-        parse_final <- function(raw) {
+        parse_final <- function(raw, stop_reason) {
             if (is.null(state$guard)) {
                 parsed <- .chat_parse(raw, format = built$format, parser = built$parser,
                                       client_validation = TRUE)
@@ -722,7 +722,7 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                         "XML_BOUNDARY decision=next_parameter count=%d", parsed$xml_boundaries))
                 }
                 return(finalize_xml(parsed, .xml_session(body, req), state$n,
-                    state$emitted, function(fmt, ...) {
+                    state$emitted, stop_reason = stop_reason, log_event = function(fmt, ...) {
                         log_event(fmt, ...)
                         if (!is.null(state$trace)) .trace_append(state$trace, sprintf(fmt, ...))
                     }))
@@ -731,10 +731,8 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                  tool_calls = NULL)
         }
 
-        # Build the Anthropic content array + stop_reason for a finished
-        # generation. Shared by the streaming finalize and the blocking JSON body.
-        build_message_body <- function(raw, n) {
-            parsed <- parse_final(raw)
+        # Build the blocking JSON body from the same final parse as the stream.
+        build_message_body <- function(parsed, n) {
             blocks <- .anthropic_content_blocks(parsed, strip_thinking)
             # Never return empty content: Claude Code rejects a message with no
             # content blocks as "empty or malformed response". A thinking model
@@ -1140,17 +1138,17 @@ llama_serve_anthropic <- function(model_path, port = 11435L,
                           if (!is.na(state$stop)) "stop_sequence" else
                           if (state$n >= req_max) "max_tokens" else "eos"
                 raw    <- paste0(state$text, collapse = "")
+                parsed <- parse_final(raw, reason)
                 # Blocking: emit the whole Anthropic message as one JSON chunk.
                 # dr_stream was opened with content_type "application/json", so the
                 # client sees an ordinary (chunked) JSON response, not SSE.
                 if (!stream) {
                     body_json <- as.character(jsonlite::toJSON(
-                        build_message_body(raw, state$n), auto_unbox = TRUE,
+                        build_message_body(parsed, state$n), auto_unbox = TRUE,
                         null = "null", digits = NA))
                     finish(reason)
                     return(list(chunk = body_json, state = s, done = TRUE))
                 }
-                parsed <- parse_final(raw)
                 hit_limit <- state$n >= req_max
                 frames <- character(0)
                 # Deferred (GENERIC) text wasn't streamed live - emit the parsed

@@ -321,10 +321,11 @@ llama_serve_openai <- function(model_path, port = 11434L,
             }
             chunks <- c(chunks, llama_gen_end(st))
             raw <- paste0(chunks, collapse = "")
-            parsed <- finalize_xml(parse_out(raw), .xml_session(body, req), n_completion)
+            hit_limit <- n_completion >= args$max_new_tokens
+            parsed <- finalize_xml(parse_out(raw), .xml_session(body, req), n_completion,
+                                   stop_reason = if (hit_limit) "max_tokens" else "eos")
             tcs    <- .openai_tool_calls(parsed)
-            finish <- .openai_finish_reason(parsed,
-                                            n_completion >= args$max_new_tokens)
+            finish <- .openai_finish_reason(parsed, hit_limit)
             return(drogonR::dr_json(.openai_completion(
                 id, model_id, parsed$content %||% "", created,
                 prompt_tokens, n_completion, finish, tool_calls = tcs)))
@@ -439,7 +440,8 @@ llama_serve_openai <- function(model_path, port = 11434L,
                 } else {
                     state$text <- c(state$text, tail)
                     state$parsed <- finalize_xml(parse_out(paste0(state$text, collapse = "")),
-                                                  .xml_session(body, req), state$n, state$emitted)
+                        .xml_session(body, req), state$n, state$emitted,
+                        stop_reason = if (state$n >= args$max_new_tokens) "max_tokens" else "eos")
                     # Whatever content the final parse reveals beyond what was
                     # streamed goes out now (all of it, for deferred formats).
                     full <- state$parsed$content %||% ""

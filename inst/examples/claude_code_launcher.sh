@@ -16,7 +16,7 @@
 #   bash claude_code_launcher.sh                  # text (Qwen3.5) + vision (Qwen2-VL)
 #   VISION_MODEL= MMPROJ= bash claude_code_launcher.sh   # text-only (no vision)
 #   bash claude_code_launcher.sh /models/other.gguf 11435  # different text model
-#   CTK=q8_0 CTV=q8_0 FA=on bash claude_code_launcher.sh /models/Qwen3-Coder-30B-A3B-Instruct-UD-IQ3_XXS.gguf
+#   CTK=f16 CTV=f16 bash claude_code_launcher.sh /models/other.gguf
 #   LLAMAR_TRACE_TOKENS=862 bash claude_code_launcher.sh /models/other.gguf
 #   LLAMAR_TRACE_REQUEST=23 bash claude_code_launcher.sh /models/other.gguf
 # TRACE_REQUEST captures one queue ticket without changing sampling. Private
@@ -31,14 +31,7 @@ set -u
 MODEL="/mnt/Data2/DS_projects/llm_models/Qwen3.5-9B-UD-Q6_K_XL.gguf"
 PORT="11435"
 # Use a 32k context by default. The server checks VRAM before loading weights.
-N_CTX="${N_CTX:-32000}"
-# Text KV cache types: f16, q8_0, q4_0. Quantized V requires Flash Attention.
-CTK="${CTK:-f16}"
-CTV="${CTV:-f16}"
-FA="${FA:-auto}"
-if [[ "${CTK,,}" != f16 || "${CTV,,}" != f16 ]]; then
-  echo "Warning: quantized KV cache (K=$CTK V=$CTV) may reduce exact recall in long conversations. Use CTK=f16 CTV=f16 for the baseline." >&2
-fi
+N_CTX="${N_CTX:-70000}"
 # GPU layers include the output layer. -1 offloads all available layers.
 N_GPU_LAYERS="${N_GPU_LAYERS:--1}"
 if [[ ! "$N_GPU_LAYERS" =~ ^(-1|[0-9]+)$ ]]; then
@@ -50,6 +43,14 @@ fi
 # hang doing cross-device copies. Set SPLIT_MODE=none to pin the model to a
 # single card (recommended when the model fits in one GPU's VRAM).
 SPLIT_MODE="${SPLIT_MODE:-layer}"
+# Tensor split requires F16. Quantized V requires Flash Attention.
+FA="${FA:-auto}"
+KV_DEFAULT=q8_0
+if [[ "$SPLIT_MODE" == tensor || "${FA,,}" == off ]]; then
+  KV_DEFAULT=f16
+fi
+CTK="${CTK:-$KV_DEFAULT}"
+CTV="${CTV:-$KV_DEFAULT}"
 # Vision (optional second model): VISION_MODEL is a vision-capable GGUF and
 # MMPROJ its paired clip projector. When both are set, image requests route to
 # this model; everything else stays on MODEL. Set both empty for a text-only
@@ -114,6 +115,7 @@ LOG="$(mktemp -- "$LOG_DIR/anthropic_${PORT}.XXXXXXXX.log")" || exit 1
 
 echo ">> starting llamaR Anthropic server"
 echo "   model: $(basename "$MODEL")"
+echo "   text KV cache: K=$CTK V=$CTV   flash_attn: $FA"
 echo "   port:  $PORT   n_ctx: $N_CTX   n_gpu_layers: $N_GPU_LAYERS   split_mode: $SPLIT_MODE   log: $LOG"
 VISION_ARG=""
 if [ -n "$VISION_MODEL" ] && [ -n "$MMPROJ" ]; then
